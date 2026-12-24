@@ -129,6 +129,7 @@ function resolveRequestSession(
 }
 
 async function start() {
+  console.log(`Starting MiniVerse server (mode: ${IS_PROD ? 'production' : 'development'}, port: ${PORT})...`);
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -152,7 +153,12 @@ async function start() {
     next();
   };
 
-  // --- Public catalog & live stats ---
+  // --- Health & public catalog ---
+  let activeStorage: 'mongodb' | 'local' = 'local';
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, storage: activeStorage });
+  });
+
   app.get('/api/meta', (_req, res) => {
     res.json({
       games: GAME_REGISTRY,
@@ -481,7 +487,8 @@ async function start() {
     });
   }
 
-  await initStore();
+  const initResult = await initStore();
+  activeStorage = initResult.storage;
 
   const shutdown = () => {
     void closeMongo().finally(() => process.exit(0));
@@ -490,7 +497,9 @@ async function start() {
   process.once('SIGINT', shutdown);
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`MiniVerse server listening on http://localhost:${PORT}`);
+    console.log(
+      `MiniVerse server listening on http://0.0.0.0:${PORT} (storage: ${activeStorage})`,
+    );
   });
 }
 
