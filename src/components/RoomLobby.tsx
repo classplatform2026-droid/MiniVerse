@@ -1,9 +1,11 @@
 import { useState } from 'react';
-import { ArrowLeft, Check, Copy, Globe, Lock, Play, Send, Users } from 'lucide-react';
+import { ArrowLeft, Check, Copy, Globe, Link2, Lock, Play, Send, Share2, Users } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { buildRoomInviteUrl, copyTextToClipboard, shareRoomInvite } from '../lib/inviteLink';
 import { GAME_REGISTRY, TOD_CATEGORIES } from '../shared/games';
 import type { TodCategory } from '../shared/types';
 import { Avatar } from './Avatar';
+import { useConfirm } from './ConfirmDialog';
 
 export function RoomLobby() {
   const {
@@ -17,7 +19,9 @@ export function RoomLobby() {
     sendWs,
     pushToast,
   } = useApp();
+  const confirmAction = useConfirm();
   const [copied, setCopied] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [nameDraft, setNameDraft] = useState(user?.username ?? '');
 
   if (!activeRoom || !user) return null;
@@ -34,14 +38,38 @@ export function RoomLobby() {
     (f) => f.onlineStatus === 'online' && !activeRoom.players.some((p) => p.id === f.id),
   );
 
+  const inviteUrl = buildRoomInviteUrl(activeRoom.code);
+
   const handleCopyCode = async () => {
-    try {
-      await navigator.clipboard.writeText(activeRoom.code);
+    const ok = await copyTextToClipboard(activeRoom.code);
+    if (ok) {
       setCopied(true);
       pushToast('success', `Copied room code ${activeRoom.code}`);
       setTimeout(() => setCopied(false), 2000);
-    } catch {
+    } else {
       pushToast('info', `Room code: ${activeRoom.code}`);
+    }
+  };
+
+  const handleCopyLink = async () => {
+    const ok = await copyTextToClipboard(inviteUrl);
+    if (ok) {
+      setCopiedLink(true);
+      pushToast('success', 'Direct invite link copied!');
+      setTimeout(() => setCopiedLink(false), 2200);
+    } else {
+      pushToast('info', inviteUrl);
+    }
+  };
+
+  const handleShareLink = async () => {
+    const outcome = await shareRoomInvite(activeRoom.code, game?.name ?? 'MiniVerse');
+    if (outcome === 'copied') {
+      setCopiedLink(true);
+      pushToast('success', 'Direct invite link copied!');
+      setTimeout(() => setCopiedLink(false), 2200);
+    } else if (outcome === 'failed') {
+      pushToast('info', inviteUrl);
     }
   };
 
@@ -49,7 +77,15 @@ export function RoomLobby() {
     <div className="max-w-3xl mx-auto py-4 animate-fade-in-up">
       <button
         type="button"
-        onClick={leaveRoom}
+        onClick={() =>
+          confirmAction({
+            title: 'Leave room?',
+            description: isHost ? 'Host control may pass to another player.' : 'You can rejoin with the invite link.',
+            confirmLabel: 'Leave',
+            cancelLabel: 'Stay',
+            onConfirm: leaveRoom,
+          })
+        }
         className="inline-flex items-center gap-2 text-xs font-medium text-zinc-400 hover:text-white transition-colors mb-5 cursor-pointer"
       >
         <ArrowLeft className="w-4 h-4" />
@@ -113,6 +149,46 @@ export function RoomLobby() {
             )}
           </button>
         </div>
+
+        {/* Direct Invite Link Bar */}
+        {canInviteMore && (
+          <div className="relative z-10 mt-5 p-3.5 sm:p-4 rounded-2xl bg-[#0b0d13]/90 border border-[#f4b942]/25 flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <div className="w-9 h-9 rounded-xl bg-[#f4b942]/12 border border-[#f4b942]/25 flex items-center justify-center text-[#f4b942] shrink-0">
+                <Link2 className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-semibold text-zinc-400">Direct Invite Link</div>
+                <input
+                  type="text"
+                  readOnly
+                  value={inviteUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  aria-label="Direct invite link"
+                  className="w-full bg-transparent font-mono text-xs text-zinc-200 focus:outline-none truncate mt-0.5"
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyLink}
+                className="flex-1 sm:flex-none h-10 px-4 rounded-xl mv-btn-primary text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedLink ? 'Copied' : 'Copy Link'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleShareLink}
+                className="flex-1 sm:flex-none h-10 px-4 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Party Category & Name Setup + Player Grid (Truth or Dare) vs 1v1 Versus Stage */}
         {isParty ? (
@@ -240,7 +316,7 @@ export function RoomLobby() {
             </div>
             <p className="text-center text-xs text-zinc-500 mt-5">
               {activeRoom.players.length < 2
-                ? 'Need at least 2 players to spin the wheel. Share the room code to invite friends.'
+                ? 'Need at least 2 players to spin the bottle. Send the direct invite link above to friends.'
                 : isHost
                   ? `${activeRoom.players.length} players ready in lobby — start whenever everyone is in.`
                   : 'Waiting for the host to start the game.'}
@@ -301,7 +377,7 @@ export function RoomLobby() {
                 </div>
                 <p className="mt-4 text-sm font-semibold text-zinc-200">Waiting for opponent</p>
                 <p className="mt-1 text-xs text-zinc-500">
-                  Share <span className="font-mono text-zinc-300">{activeRoom.code}</span> to join
+                  Send the invite link above or code <span className="font-mono text-zinc-300">{activeRoom.code}</span>
                 </p>
               </div>
             )}

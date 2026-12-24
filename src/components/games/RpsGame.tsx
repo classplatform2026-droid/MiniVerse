@@ -4,6 +4,7 @@ import { useApp } from '../../context/AppContext';
 import { sfx } from '../../lib/sound';
 import type { RpsChoice, RpsMatchState } from '../../shared/types';
 import { Avatar } from '../Avatar';
+import { useConfirm } from '../ConfirmDialog';
 
 function RpsGlyph({ choice, className = 'w-12 h-12' }: { choice: RpsChoice; className?: string }) {
   if (choice === 'rock') {
@@ -65,6 +66,7 @@ export function RpsGame({ state }: { state: RpsMatchState }) {
     leaveRoom,
     voteRematch,
   } = useApp();
+  const confirmAction = useConfirm();
 
   const [timeLeftMs, setTimeLeftMs] = useState(0);
   const revealedRoundRef = useRef(0);
@@ -127,7 +129,15 @@ export function RpsGame({ state }: { state: RpsMatchState }) {
       <div className="flex items-center justify-between mb-4">
         <button
           type="button"
-          onClick={leaveRoom}
+          onClick={() =>
+            confirmAction({
+              title: state.phase === 'finished' ? 'Leave match?' : 'Exit match?',
+              description: state.phase === 'finished' ? undefined : 'You may forfeit this match.',
+              confirmLabel: 'Exit',
+              cancelLabel: 'Stay',
+              onConfirm: leaveRoom,
+            })
+          }
           className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
@@ -371,7 +381,14 @@ export function RpsGame({ state }: { state: RpsMatchState }) {
             </button>
             <button
               type="button"
-              onClick={leaveRoom}
+              onClick={() =>
+                confirmAction({
+                  title: 'Leave room?',
+                  confirmLabel: 'Leave',
+                  cancelLabel: 'Stay',
+                  onConfirm: leaveRoom,
+                })
+              }
               className="flex-1 h-12 rounded-xl mv-btn-secondary font-medium text-sm cursor-pointer"
             >
               Back to Hub

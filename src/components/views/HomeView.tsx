@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Bot, Gift, KeyRound, Play, Send, Users } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { GAME_IMAGES } from '../../lib/assets';
+import { extractRoomCode } from '../../lib/inviteLink';
 import { GAME_REGISTRY } from '../../shared/games';
 import { Avatar } from '../Avatar';
 
@@ -38,9 +39,9 @@ export function HomeView() {
 
   const handleJoinCode = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = roomCode.trim().toUpperCase();
+    const cleaned = extractRoomCode(roomCode);
     if (cleaned.length < 4) {
-      pushToast('error', 'Enter a valid room code.');
+      pushToast('error', 'Enter a valid room code or invite link.');
       return;
     }
     joinRoom(cleaned);
@@ -90,10 +91,14 @@ export function HomeView() {
               <KeyRound className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                maxLength={8}
                 value={roomCode}
-                onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
-                placeholder="Room code"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setRoomCode(
+                    val.includes('?') || val.includes('/') ? extractRoomCode(val) : val.toUpperCase(),
+                  );
+                }}
+                placeholder="Code or link"
                 className="w-full sm:w-36 h-10 pl-8 pr-2.5 rounded-xl bg-[#0f1117] border border-white/[0.1] font-mono text-xs text-white uppercase tracking-[0.12em] placeholder:normal-case placeholder:tracking-normal placeholder:font-sans placeholder:text-zinc-500 focus:outline-none focus:border-[#f4b942] transition-colors"
               />
             </div>

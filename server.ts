@@ -346,6 +346,98 @@ async function start() {
     res.json({ ok: true });
   });
 
+  // --- Helper: inject absolute & room-aware OpenGraph tags for chat link previews ---
+  const escapeHtmlAttr = (value: string): string =>
+    value
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+
+  const getPublicOrigin = (req: Request): string => {
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const proto = rawProto === 'http' ? 'http' : 'https';
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    if (rawHost && /^[a-zA-Z0-9.:-]+$/.test(rawHost)) {
+      return `${proto}://${rawHost}`;
+    }
+    const envUrl = process.env.APP_URL?.trim();
+    if (envUrl) {
+      try {
+        return new URL(envUrl).origin;
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    return `http://localhost:${PORT}`;
+  };
+
+  const injectOpenGraphTags = (html: string, req: Request): string => {
+    const origin = getPublicOrigin(req);
+    const joinRaw = typeof req.query.join === 'string'
+      ? req.query.join
+      : typeof req.query.room === 'string'
+        ? req.query.room
+        : '';
+    const cleanJoin = joinRaw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const roomPreview = /^[A-Z0-9]{4,8}$/.test(cleanJoin) ? hub.getRoomPreview(cleanJoin) : null;
+
+    let title = 'MiniVerse — Play Live Multiplayer Mini Games';
+    let description = 'Play Truth or Dare, Quiz Battle, and Rock Paper Scissors live with friends. Instant rooms, no login required.';
+    let imagePath = '/og/miniverse-preview.jpg';
+    let imageAlt = 'MiniVerse — Truth or Dare, Quiz Battle, and Rock Paper Scissors';
+    let canonicalUrl = `${origin}/`;
+
+    if (roomPreview) {
+      const gameInfo = GAME_REGISTRY.find((g) => g.id === roomPreview.gameId);
+      const gameName = gameInfo?.name ?? 'MiniVerse';
+      title = `Join ${gameName} Room (${roomPreview.code}) — MiniVerse`;
+      description = `${roomPreview.hostName} invited you to play ${gameName} (${roomPreview.playerCount}/${roomPreview.maxPlayers} players). Tap to join instantly — no login required.`;
+      imagePath = `/og/${roomPreview.gameId}.jpg`;
+      imageAlt = `${gameName} on MiniVerse`;
+      canonicalUrl = `${origin}/?join=${encodeURIComponent(roomPreview.code)}`;
+    } else if (/^[A-Z0-9]{4,8}$/.test(cleanJoin)) {
+      title = `Join Room ${cleanJoin} — MiniVerse`;
+      description = 'Tap the invite link to jump straight into the live MiniVerse game room with your friends.';
+      canonicalUrl = `${origin}/?join=${encodeURIComponent(cleanJoin)}`;
+    }
+
+    const imageUrl = `${origin}${imagePath}`;
+    const ogBlock = [
+      `<title>${escapeHtmlAttr(title)}</title>`,
+      `<meta name="description" content="${escapeHtmlAttr(description)}" />`,
+      `<meta property="og:site_name" content="MiniVerse" />`,
+      `<meta property="og:type" content="website" />`,
+      `<meta property="og:url" content="${escapeHtmlAttr(canonicalUrl)}" />`,
+      `<meta property="og:title" content="${escapeHtmlAttr(title)}" />`,
+      `<meta property="og:description" content="${escapeHtmlAttr(description)}" />`,
+      `<meta property="og:image" content="${escapeHtmlAttr(imageUrl)}" />`,
+      `<meta property="og:image:secure_url" content="${escapeHtmlAttr(imageUrl)}" />`,
+      `<meta property="og:image:type" content="image/jpeg" />`,
+      `<meta property="og:image:width" content="1200" />`,
+      `<meta property="og:image:height" content="630" />`,
+      `<meta property="og:image:alt" content="${escapeHtmlAttr(imageAlt)}" />`,
+      `<meta name="twitter:card" content="summary_large_image" />`,
+      `<meta name="twitter:title" content="${escapeHtmlAttr(title)}" />`,
+      `<meta name="twitter:description" content="${escapeHtmlAttr(description)}" />`,
+      `<meta name="twitter:image" content="${escapeHtmlAttr(imageUrl)}" />`,
+      `<link rel="canonical" href="${escapeHtmlAttr(canonicalUrl)}" />`,
+    ].join('\n    ');
+
+    const stripped = html
+      .replace(/<title>[\s\S]*?<\/title>\s*/gi, '')
+      .replace(/<meta\s+name="(?:description|twitter:[^"]+)"[^>]*>\s*/gi, '')
+      .replace(/<meta\s+property="og:[^"]+"[^>]*>\s*/gi, '')
+      .replace(/<link\s+rel="canonical"[^>]*>\s*/gi, '');
+
+    return stripped.replace('</head>', `    ${ogBlock}\n  </head>`);
+  };
+
   // --- Vite middleware (dev) or static bundle (prod) ---
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -353,14 +445,36 @@ async function start() {
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
+
+    app.get(['/', '/index.html'], async (req, res, next) => {
+      try {
+        const indexFile = path.resolve(process.cwd(), 'index.html');
+        const template = fs.readFileSync(indexFile, 'utf-8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+        const withOg = injectOpenGraphTags(transformed, req);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(withOg);
+      } catch (err) {
+        next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use(
+      '/og',
+      express.static(path.join(distDir, 'og'), {
+        maxAge: '7d',
+        immutable: false,
+      }),
+    );
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (req, res) => {
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
+        const template = fs.readFileSync(indexFile, 'utf-8');
+        const withOg = injectOpenGraphTags(template, req);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(withOg);
       } else {
         res.status(404).send('App build not found.');
       }

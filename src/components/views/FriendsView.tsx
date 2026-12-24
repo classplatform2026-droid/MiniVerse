@@ -4,11 +4,13 @@ import { useApp } from '../../context/AppContext';
 import { apiRequest } from '../../lib/api';
 import type { GameId, UserPublic } from '../../shared/types';
 import { Avatar } from '../Avatar';
+import { useConfirm } from '../ConfirmDialog';
 
 type SearchResult = UserPublic & { relation: 'friend' | 'pending_out' | 'pending_in' | 'none' };
 
 export function FriendsView() {
   const { friendsData, refreshFriends, inviteFriend, pushToast } = useApp();
+  const confirmAction = useConfirm();
   const [subTab, setSubTab] = useState<'friends' | 'search' | 'recent'>('friends');
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
@@ -266,7 +268,14 @@ export function FriendsView() {
                         )}
                         <button
                           type="button"
-                          onClick={() => unfriend(friend.id)}
+                          onClick={() =>
+                            confirmAction({
+                              title: `Remove ${friend.username}?`,
+                              confirmLabel: 'Remove',
+                              cancelLabel: 'Cancel',
+                              onConfirm: () => void unfriend(friend.id),
+                            })
+                          }
                           aria-label={`Remove ${friend.username}`}
                           className="w-9 h-9 rounded-lg mv-btn-secondary text-zinc-400 hover:text-rose-400 hover:border-rose-500/30 flex items-center justify-center cursor-pointer"
                         >

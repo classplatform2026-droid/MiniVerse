@@ -1,5 +1,6 @@
 import { Loader2 } from 'lucide-react';
 import { AppProvider, useApp } from './context/AppContext';
+import { ConfirmProvider } from './components/ConfirmDialog';
 import { AuthScreen } from './components/AuthScreen';
 import { Shell } from './components/Shell';
 import { RoomLobby } from './components/RoomLobby';
@@ -87,7 +88,9 @@ function MiniVerseApp() {
 export default function App() {
   return (
     <AppProvider>
-      <MiniVerseApp />
+      <ConfirmProvider>
+        <MiniVerseApp />
+      </ConfirmProvider>
     </AppProvider>
   );
 }

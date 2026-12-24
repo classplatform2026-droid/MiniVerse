@@ -1,6 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { apiRequest, getAuthToken, setAuthToken } from '../lib/api';
 import { isSoundEnabled, setSoundEnabled as persistSound, sfx } from '../lib/sound';
+import {
+  clearJoinCodeFromUrl,
+  extractRoomCode,
+  getPendingJoinCodeFromUrl,
+} from '../lib/inviteLink';
 import type {
   AuthUserResponse,
   DailyRewardInfo,
@@ -145,6 +150,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const mountedRef = useRef(true);
   const activeUserIdRef = useRef<string | null>(null);
   const authRecoveringRef = useRef(false);
+  const pendingJoinCodeRef = useRef<string | null>(getPendingJoinCodeFromUrl());
 
   useEffect(() => {
     activeUserIdRef.current = user?.id ?? null;
@@ -210,10 +216,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const handleServerMessage = useCallback(
     (msg: WsServerMessage) => {
       switch (msg.type) {
-        case 'auth:ok':
+        case 'auth:ok': {
           authRecoveringRef.current = false;
           setOnlineCount(msg.onlineCount);
+          const pendingCode = pendingJoinCodeRef.current;
+          if (pendingCode) {
+            pendingJoinCodeRef.current = null;
+            clearJoinCodeFromUrl();
+            sendWs({ type: 'room:join', code: pendingCode });
+            pushToast('info', `Joining room ${pendingCode}...`);
+          }
           break;
+        }
         case 'auth:error':
           if (!authRecoveringRef.current) {
             authRecoveringRef.current = true;
@@ -324,7 +338,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           break;
       }
     },
-    [pushToast, refreshFriends, refreshUser],
+    [pushToast, refreshFriends, refreshUser, sendWs],
   );
 
   // Maintain countdown ticker for opponent disconnect notice
@@ -522,8 +536,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const joinRoom = useCallback(
     (code: string) => {
+      const clean = extractRoomCode(code);
+      if (!clean) return;
+      pendingJoinCodeRef.current = null;
+      clearJoinCodeFromUrl();
       sfx.tap();
-      sendWs({ type: 'room:join', code: code.trim().toUpperCase() });
+      sendWs({ type: 'room:join', code: clean });
     },
     [sendWs],
   );

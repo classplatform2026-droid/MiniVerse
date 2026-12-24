@@ -25,6 +25,7 @@ import { sfx } from '../../lib/sound';
 import { TOD_CATEGORIES, TOD_REACTIONS } from '../../shared/games';
 import type { RoomPlayer, TodCategory, TodChoice, TodMatchState } from '../../shared/types';
 import { Avatar } from '../Avatar';
+import { useConfirm } from '../ConfirmDialog';
 
 function compressImageToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -179,6 +180,7 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
     voteRematch,
     pushToast,
   } = useApp();
+  const confirmAction = useConfirm();
 
   const [now, setNow] = useState(Date.now());
   const [answerText, setAnswerText] = useState('');
@@ -431,7 +433,20 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <button
           type="button"
-          onClick={leaveRoom}
+          onClick={() =>
+            confirmAction({
+              title: state.phase === 'finished' ? 'Leave room?' : 'Exit game?',
+              description:
+                state.phase === 'finished'
+                  ? undefined
+                  : isHost
+                    ? 'Another player will become host if you leave.'
+                    : 'You can rejoin within 30s if you reconnect.',
+              confirmLabel: 'Exit',
+              cancelLabel: 'Stay',
+              onConfirm: leaveRoom,
+            })
+          }
           className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
@@ -463,7 +478,15 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
           {isHost && state.phase !== 'finished' && (
             <button
               type="button"
-              onClick={() => sendWs({ type: 'game:action', action: { kind: 'tod_end_game' } })}
+              onClick={() =>
+                confirmAction({
+                  title: 'End game for everyone?',
+                  description: 'The current game will finish and show results.',
+                  confirmLabel: 'End',
+                  cancelLabel: 'Cancel',
+                  onConfirm: () => sendWs({ type: 'game:action', action: { kind: 'tod_end_game' } }),
+                })
+              }
               className="h-9 px-3 rounded-xl mv-btn-secondary text-xs font-medium text-zinc-400 hover:text-rose-400 cursor-pointer"
             >
               End
@@ -970,7 +993,14 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
                   </button>
                   <button
                     type="button"
-                    onClick={leaveRoom}
+                    onClick={() =>
+                      confirmAction({
+                        title: 'Leave room?',
+                        confirmLabel: 'Leave',
+                        cancelLabel: 'Stay',
+                        onConfirm: leaveRoom,
+                      })
+                    }
                     className="flex-1 h-12 rounded-xl mv-btn-secondary text-sm font-medium cursor-pointer"
                   >
                     Exit
@@ -1101,8 +1131,15 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
 
       {/* Add Custom Question Modal */}
       {showAddPrompt && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl mv-panel p-5 sm:p-6 pb-safe animate-pop-in">
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm overflow-y-auto overscroll-contain"
+          onClick={() => setShowAddPrompt(false)}
+        >
+          <div className="min-h-full flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="mt-auto sm:my-auto w-full max-w-md max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-t-3xl sm:rounded-3xl mv-panel p-5 sm:p-6 pb-safe animate-pop-in"
+            >
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-display text-xl font-bold text-white">Add Custom Prompt</h3>
               <button
@@ -1160,7 +1197,8 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
               <button type="submit" className="w-full h-11 rounded-xl mv-btn-primary text-sm font-bold cursor-pointer">
                 Add to Room Deck
               </button>
-            </form>
+              </form>
+            </div>
           </div>
         </div>
       )}

@@ -22,6 +22,7 @@ import { AVATAR_OPTIONS } from '../../lib/assets';
 import { ACHIEVEMENTS } from '../../shared/games';
 import type { AchievementDef, MatchHistoryEntry } from '../../shared/types';
 import { Avatar } from '../Avatar';
+import { useConfirm } from '../ConfirmDialog';
 
 function AchievementIcon({ name }: { name: AchievementDef['icon'] }) {
   switch (name) {
@@ -56,6 +57,7 @@ export function ProfileView() {
     toggleSound,
     pushToast,
   } = useApp();
+  const confirmAction = useConfirm();
 
   const [editing, setEditing] = useState(false);
   const [nameDraft, setNameDraft] = useState(user?.username ?? '');
@@ -201,7 +203,15 @@ export function ProfileView() {
             ) : (
               <button
                 type="button"
-                onClick={logout}
+                onClick={() =>
+                  confirmAction({
+                    title: 'Sign out?',
+                    description: 'You will switch back to your device profile.',
+                    confirmLabel: 'Sign out',
+                    cancelLabel: 'Cancel',
+                    onConfirm: () => void logout(),
+                  })
+                }
                 aria-label="Sign out"
                 title="Sign out"
                 className="w-11 h-11 sm:w-10 sm:h-10 rounded-xl mv-btn-secondary text-zinc-400 hover:text-rose-400 hover:border-rose-500/30 flex items-center justify-center cursor-pointer shrink-0"

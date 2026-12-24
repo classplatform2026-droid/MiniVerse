@@ -186,36 +186,38 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
       {/* Live Quick Match Queue Overlay */}
       {queue.searching && queuedGame && (
-        <div className="fixed inset-0 z-50 bg-[#08090d]/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-3xl mv-panel p-6 border-[#f4b942]/35 text-center animate-pop-in">
-            <div className="w-12 h-12 mx-auto rounded-2xl bg-[#f4b942]/12 border border-[#f4b942]/30 text-[#f4b942] flex items-center justify-center">
-              <Loader2 className="w-6 h-6 animate-spin" />
-            </div>
-            <h2 className="font-display text-xl font-bold text-white mt-4">
-              Finding player...
-            </h2>
-            <p className="text-xs text-zinc-400 font-mono tabular-nums mt-1">
-              {queuedGame.name}
-              {queue.gameId === 'rps' ? ` · Best of ${queue.bestOf}` : ''} · {queue.elapsedSec}s
-            </p>
+        <div className="fixed inset-0 z-50 bg-[#08090d]/70 backdrop-blur-sm overflow-y-auto overscroll-contain">
+          <div className="min-h-full flex items-center justify-center p-3 sm:p-4">
+            <div className="my-auto w-full max-w-sm max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-3xl mv-panel p-5 sm:p-6 border-[#f4b942]/35 text-center animate-pop-in">
+              <div className="w-12 h-12 mx-auto rounded-2xl bg-[#f4b942]/12 border border-[#f4b942]/30 text-[#f4b942] flex items-center justify-center">
+                <Loader2 className="w-6 h-6 animate-spin" />
+              </div>
+              <h2 className="font-display text-xl font-bold text-white mt-4">
+                Finding player...
+              </h2>
+              <p className="text-xs text-zinc-400 font-mono tabular-nums mt-1">
+                {queuedGame.name}
+                {queue.gameId === 'rps' ? ` · Best of ${queue.bestOf}` : ''} · {queue.elapsedSec}s
+              </p>
 
-            <div className="mt-5 flex flex-col gap-2.5">
-              <button
-                type="button"
-                onClick={() => startPractice(queuedGame.id, queue.bestOf)}
-                className="w-full h-12 rounded-xl mv-btn-primary text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Bot className="w-4 h-4" />
-                <span>Play vs Bot Now</span>
-              </button>
-              <button
-                type="button"
-                onClick={cancelQuickMatch}
-                className="w-full h-10 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>Cancel</span>
-              </button>
+              <div className="mt-5 flex flex-col gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => startPractice(queuedGame.id, queue.bestOf)}
+                  className="w-full h-12 rounded-xl mv-btn-primary text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Bot className="w-4 h-4" />
+                  <span>Play vs Bot Now</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelQuickMatch}
+                  className="w-full h-10 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Cancel</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -223,7 +225,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
       {/* Incoming Live Friend Invite */}
       {pendingInvite && (
-        <div className="fixed inset-x-3 top-[64px] md:top-[72px] md:left-auto md:right-6 md:w-[372px] z-50 rounded-2xl mv-panel p-4 border-[#f4b942]/45 animate-pop-in">
+        <div className="fixed inset-x-3 top-[64px] md:top-[72px] md:left-auto md:right-6 md:w-[372px] max-h-[calc(100dvh-5rem)] overflow-y-auto z-50 rounded-2xl mv-panel p-4 border-[#f4b942]/45 animate-pop-in">
           <div className="flex items-center gap-3">
             <Avatar avatarId={pendingInvite.from.avatarId} username={pendingInvite.from.username} size="md" />
             <div className="min-w-0 flex-1">

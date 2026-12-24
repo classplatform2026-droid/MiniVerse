@@ -4,6 +4,7 @@ import { useApp } from '../../context/AppContext';
 import { sfx } from '../../lib/sound';
 import type { QuizMatchState } from '../../shared/types';
 import { Avatar } from '../Avatar';
+import { useConfirm } from '../ConfirmDialog';
 
 const OPTION_KEYS = ['A', 'B', 'C', 'D'];
 const QUESTION_MS = 12000;
@@ -53,6 +54,7 @@ export function QuizBattleGame({ state }: { state: QuizMatchState }) {
     leaveRoom,
     voteRematch,
   } = useApp();
+  const confirmAction = useConfirm();
 
   const [selectedOpt, setSelectedOpt] = useState<number | null>(null);
   const [timeLeftMs, setTimeLeftMs] = useState(0);
@@ -130,7 +132,15 @@ export function QuizBattleGame({ state }: { state: QuizMatchState }) {
       <div className="flex items-center justify-between mb-4">
         <button
           type="button"
-          onClick={leaveRoom}
+          onClick={() =>
+            confirmAction({
+              title: state.phase === 'finished' ? 'Leave match?' : 'Exit match?',
+              description: state.phase === 'finished' ? undefined : 'You may forfeit this match.',
+              confirmLabel: 'Exit',
+              cancelLabel: 'Stay',
+              onConfirm: leaveRoom,
+            })
+          }
           className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
@@ -358,7 +368,14 @@ export function QuizBattleGame({ state }: { state: QuizMatchState }) {
             </button>
             <button
               type="button"
-              onClick={leaveRoom}
+              onClick={() =>
+                confirmAction({
+                  title: 'Leave room?',
+                  confirmLabel: 'Leave',
+                  cancelLabel: 'Stay',
+                  onConfirm: leaveRoom,
+                })
+              }
               className="flex-1 h-12 rounded-xl mv-btn-secondary font-medium text-sm cursor-pointer"
             >
               Back to Hub

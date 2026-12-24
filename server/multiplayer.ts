@@ -145,6 +145,28 @@ export class MultiplayerHub {
       .map((r) => this.toRoomPublic(r));
   }
 
+  public getRoomPreview(code: string): {
+    code: string;
+    gameId: GameId;
+    hostName: string;
+    playerCount: number;
+    maxPlayers: number;
+    status: RoomPublic['status'];
+  } | null {
+    const clean = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const room = this.rooms.get(clean);
+    if (!room || room.isPractice) return null;
+    const host = room.players.find((p) => p.id === room.hostId) ?? room.players[0];
+    return {
+      code: room.code,
+      gameId: room.gameId,
+      hostName: host?.username ?? 'A friend',
+      playerCount: room.players.length,
+      maxPlayers: this.maxPlayersForGame(room.gameId),
+      status: room.status,
+    };
+  }
+
   public notifyFriendsChanged(userIds: string[]) {
     for (const uid of userIds) {
       this.sendToUser(uid, { type: 'friends:changed' });
