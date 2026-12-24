@@ -37,12 +37,9 @@ export const GAME_REGISTRY: GameMeta[] = [
 ];
 
 export const TOD_CATEGORIES = [
-  { id: 'all', label: 'All' },
+  { id: 'friends', label: 'Friends' },
+  { id: 'family', label: 'Family' },
   { id: 'funny', label: 'Funny' },
-  { id: 'friendship', label: 'Friendship' },
-  { id: 'challenge', label: 'Challenge' },
-  { id: 'personal', label: 'Personal' },
-  { id: 'extreme', label: 'Extreme' },
 ] as const;
 
 export const TOD_REACTIONS = ['😂', '🔥', '👏', '😱', '❤️', '💀'] as const;

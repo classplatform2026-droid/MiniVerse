@@ -19,8 +19,12 @@ import {
   recordPartyMatchResult,
   toPublicUser,
   touchLastSeen,
+  updateUserProfile,
   verifyToken,
 } from './store.ts';
+import type { TodCategory } from '../src/shared/types.ts';
+
+const VALID_TOD_CATEGORIES: TodCategory[] = ['friends', 'family', 'funny'];
 
 interface InternalRoom {
   code: string;
@@ -34,6 +38,7 @@ interface InternalRoom {
   isPractice: boolean;
   session: MiniGameSession | null;
   rematchVotes: Set<string>;
+  todCategory?: TodCategory;
 }
 
 interface QueueTicket {
@@ -43,7 +48,7 @@ interface QueueTicket {
   joinedAt: number;
 }
 
-const DISCONNECT_GRACE_MS = 15000;
+const DISCONNECT_GRACE_MS = 30000;
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function generateRoomCode(existing: Set<string>): string {
@@ -81,7 +86,7 @@ export class MultiplayerHub {
   private disconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(httpServer: HttpServer) {
-    this.wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+    this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 1024 * 1024 });
     this.wss.on('connection', (ws, req) => this.handleConnection(ws, req.headers.cookie));
 
     // Periodic queue elapsed ticker for waiting players
@@ -158,6 +163,7 @@ export class MultiplayerHub {
       players: room.players.map((p) => ({ ...p })),
       createdAt: room.createdAt,
       isPractice: room.isPractice,
+      todCategory: room.todCategory,
     };
   }
 
@@ -358,15 +364,24 @@ export class MultiplayerHub {
         this.destroyRoom(room.code);
         return;
       }
-      if (room.gameId === 'truth-or-dare') {
-        return; // Party game keeps going smoothly
-      }
-      for (const other of room.players) {
-        if (other.id !== userId) {
-          this.sendToUser(other.id, {
-            type: 'match:opponent_disconnected',
-            secondsLeft: Math.round(DISCONNECT_GRACE_MS / 1000),
-          });
+      if (room.gameId !== 'truth-or-dare') {
+        for (const other of room.players) {
+          if (other.id !== userId) {
+            this.sendToUser(other.id, {
+              type: 'match:opponent_disconnected',
+              secondsLeft: Math.round(DISCONNECT_GRACE_MS / 1000),
+            });
+          }
+        }
+      } else {
+        for (const other of room.players) {
+          if (other.id !== userId && other.connected) {
+            this.sendToUser(other.id, {
+              type: 'toast',
+              level: 'info',
+              message: `${player.username} disconnected (30s to reconnect).`,
+            });
+          }
         }
       }
       const existingTimer = this.disconnectTimers.get(userId);
@@ -377,7 +392,20 @@ export class MultiplayerHub {
         if (!current || !current.session) return;
         const p = current.players.find((pl) => pl.id === userId);
         if (p && !p.connected && (current.status === 'playing' || current.status === 'starting')) {
-          current.session.forfeit(userId);
+          if (current.gameId === 'truth-or-dare') {
+            // Migrate host if the disconnected host missed the 30s grace window
+            if (current.hostId === userId) {
+              const nextHost = current.players.find((pl) => pl.id !== userId && pl.connected && !pl.isBot);
+              if (nextHost) {
+                current.hostId = nextHost.id;
+                current.session.setHostId?.(nextHost.id);
+                this.broadcastRoomState(current);
+              }
+            }
+            current.session.handlePlayerLeft?.(userId);
+          } else {
+            current.session.forfeit(userId);
+          }
         }
       }, DISCONNECT_GRACE_MS);
       this.disconnectTimers.set(userId, timer);
@@ -400,12 +428,56 @@ export class MultiplayerHub {
         break;
       case 'room:create':
         if (!isValidGameId(msg.gameId)) return;
-        this.createRoom(userId, msg.gameId, Boolean(msg.isPrivate), msg.bestOf === 5 ? 5 : 3, false);
+        this.createRoom(
+          userId,
+          msg.gameId,
+          Boolean(msg.isPrivate),
+          msg.bestOf === 5 ? 5 : 3,
+          false,
+          VALID_TOD_CATEGORIES.includes(msg.todCategory as TodCategory) ? msg.todCategory : 'funny',
+        );
         break;
       case 'room:practice':
         if (!isValidGameId(msg.gameId)) return;
-        this.createRoom(userId, msg.gameId, true, msg.bestOf === 5 ? 5 : 3, true);
+        this.createRoom(
+          userId,
+          msg.gameId,
+          true,
+          msg.bestOf === 5 ? 5 : 3,
+          true,
+          VALID_TOD_CATEGORIES.includes(msg.todCategory as TodCategory) ? msg.todCategory : 'funny',
+        );
         break;
+      case 'room:set_category': {
+        const code = this.roomCodeByUser.get(userId);
+        if (!code) return;
+        const room = this.rooms.get(code);
+        if (!room || room.gameId !== 'truth-or-dare' || room.hostId !== userId || room.status !== 'waiting') return;
+        if (VALID_TOD_CATEGORIES.includes(msg.category)) {
+          room.todCategory = msg.category;
+          this.broadcastRoomState(room);
+        }
+        break;
+      }
+      case 'room:update_name': {
+        if (typeof msg.username !== 'string') return;
+        const res = updateUserProfile(userId, { username: msg.username });
+        if (!res.ok) {
+          this.send(ws, { type: 'toast', level: 'error', message: res.error });
+          return;
+        }
+        const code = this.roomCodeByUser.get(userId);
+        if (code) {
+          const room = this.rooms.get(code);
+          const p = room?.players.find((pl) => pl.id === userId);
+          if (room && p) {
+            const pub = toPublicUser(userId, this.getPresence);
+            if (pub) p.username = pub.username;
+            this.broadcastRoomState(room);
+          }
+        }
+        break;
+      }
       case 'room:join':
         if (typeof msg.code !== 'string') return;
         this.joinRoomByCode(userId, msg.code.trim().toUpperCase());
@@ -521,6 +593,7 @@ export class MultiplayerHub {
     isPrivate: boolean,
     bestOf: 3 | 5,
     isPractice: boolean,
+    todCategory: TodCategory = 'funny',
   ): InternalRoom | null {
     this.leaveQueue(userId);
     this.leaveRoom(userId);
@@ -582,6 +655,7 @@ export class MultiplayerHub {
       isPractice,
       session: null,
       rematchVotes: new Set(),
+      todCategory: gameId === 'truth-or-dare' ? todCategory : undefined,
     };
     this.rooms.set(code, room);
     this.roomCodeByUser.set(userId, code);
@@ -644,6 +718,24 @@ export class MultiplayerHub {
     if (!room) return;
 
     if (room.session && (room.status === 'playing' || room.status === 'starting') && !room.isPractice) {
+      if (room.gameId === 'truth-or-dare') {
+        const wasHost = room.hostId === userId;
+        room.players = room.players.filter((p) => p.id !== userId);
+        if (room.players.length === 0) {
+          this.destroyRoom(code);
+          return;
+        }
+        if (wasHost) {
+          const nextHost = room.players.find((pl) => pl.connected && !pl.isBot) ?? room.players[0];
+          room.hostId = nextHost.id;
+          room.session.setHostId?.(nextHost.id);
+        }
+        room.session.handlePlayerLeft?.(userId);
+        this.broadcastRoomState(room);
+        this.broadcastUserPresence(userId);
+        this.broadcastPresenceStats();
+        return;
+      }
       room.session.forfeit(userId);
       room.players = room.players.filter((p) => p.id !== userId);
       if (room.players.length === 0) {
@@ -762,9 +854,11 @@ export class MultiplayerHub {
       gameId: room.gameId,
       players: playerIds,
       hostId: room.hostId,
+      initialCategory: room.todCategory ?? 'funny',
       playerNames,
       bestOf: room.bestOf,
       isPractice: room.isPractice,
+      getConnectedIds: () => room.players.filter((p) => p.connected).map((p) => p.id),
       emitState: (forUserId, state) => {
         this.sendToUser(forUserId, { type: 'match:state', state });
       },

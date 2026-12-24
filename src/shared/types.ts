@@ -120,6 +120,7 @@ export interface RoomPublic {
   players: RoomPlayer[];
   createdAt: number;
   isPractice?: boolean;
+  todCategory?: TodCategory;
 }
 
 export interface GameInvite {
@@ -190,17 +191,34 @@ export interface RpsMatchState {
 }
 
 // Truth or Dare Protocol (2-8 players)
-export type TodCategory = 'all' | 'funny' | 'friendship' | 'challenge' | 'personal' | 'extreme';
+export type TodCategory = 'friends' | 'family' | 'funny';
 export type TodChoice = 'truth' | 'dare';
-export type TodOutcome = 'completed' | 'skipped' | 'passed';
+export type TodOutcome = 'passed' | 'failed' | 'skipped' | 'timeout';
+export type TodAnswerType = 'text' | 'photo' | 'voice' | 'done';
 
 export interface TodPrompt {
   id: string;
   type: TodChoice;
-  category: Exclude<TodCategory, 'all'>;
+  category: TodCategory;
   text: string;
   isCustom?: boolean;
   addedBy?: string;
+}
+
+export interface TodSubmission {
+  type: TodAnswerType;
+  text?: string;
+  mediaUrl?: string;
+  submittedAt: number;
+}
+
+export interface TodChatMessage {
+  id: string;
+  userId: string;
+  username: string;
+  text: string;
+  kind: 'chat' | 'truth_answer' | 'system';
+  createdAt: number;
 }
 
 export interface TodPlayerStats {
@@ -208,7 +226,8 @@ export interface TodPlayerStats {
   truths: number;
   dares: number;
   skipped: number;
-  passed: number;
+  failed: number;
+  skipsLeft: number;
   turns: number;
 }
 
@@ -217,10 +236,13 @@ export interface TodTurnRecord {
   playerId: string;
   playerName: string;
   choice: TodChoice;
-  category: Exclude<TodCategory, 'all'>;
+  category: TodCategory;
   promptText: string;
   outcome: TodOutcome;
   points: number;
+  passVotes: number;
+  failVotes: number;
+  passPct?: number;
 }
 
 export interface TodReactionEvent {
@@ -233,9 +255,10 @@ export interface TodReactionEvent {
 
 export interface TodMatchState {
   gameId: 'truth-or-dare';
-  phase: 'idle' | 'spinning' | 'choose' | 'challenge' | 'turn_result' | 'finished';
+  phase: 'idle' | 'spinning' | 'choose' | 'respond' | 'voting' | 'turn_result' | 'finished';
   turn: number;
   maxTurns: number;
+  hostId: string;
   selectedPlayerId: string | null;
   spinnerPlayerId: string;
   spinAngle: number;
@@ -243,17 +266,22 @@ export interface TodMatchState {
   selectedCategory: TodCategory;
   selectedChoice: TodChoice | null;
   currentPrompt: TodPrompt | null;
+  currentSubmission: TodSubmission | null;
+  votes: Record<string, 'pass' | 'fail'>;
   lastOutcome: TodOutcome | null;
   lastPoints: number;
+  lastVoteSummary: { pass: number; fail: number; passPct: number } | null;
   playerStats: Record<string, TodPlayerStats>;
   customPromptsCount: number;
   customPrompts: TodPrompt[];
+  chatMessages: TodChatMessage[];
   history: TodTurnRecord[];
   winnerId: string | null;
   isDraw: boolean;
   xpEarned: Record<string, number>;
   serverTime: number;
   phaseEndsAt: number;
+  maxSkipsPerPlayer: number;
 }
 
 export type MatchState = QuizMatchState | RpsMatchState | TodMatchState;
@@ -262,13 +290,15 @@ export type WsClientMessage =
   | { type: 'auth'; token: string }
   | { type: 'queue:join'; gameId: GameId; bestOf?: 3 | 5 }
   | { type: 'queue:leave' }
-  | { type: 'room:create'; gameId: GameId; isPrivate: boolean; bestOf?: 3 | 5 }
+  | { type: 'room:create'; gameId: GameId; isPrivate: boolean; bestOf?: 3 | 5; todCategory?: TodCategory }
   | { type: 'room:join'; code: string }
   | { type: 'room:leave' }
   | { type: 'room:ready'; ready: boolean }
+  | { type: 'room:set_category'; category: TodCategory }
+  | { type: 'room:update_name'; username: string }
   | { type: 'room:start' }
   | { type: 'room:rematch' }
-  | { type: 'room:practice'; gameId: GameId; bestOf?: 3 | 5 }
+  | { type: 'room:practice'; gameId: GameId; bestOf?: 3 | 5; todCategory?: TodCategory }
   | { type: 'invite:send'; toUserId: string; gameId: GameId; roomCode?: string; bestOf?: 3 | 5 }
   | { type: 'invite:respond'; inviteId: string; accept: boolean }
   | {
@@ -279,8 +309,11 @@ export type WsClientMessage =
         | { kind: 'tod_spin' }
         | { kind: 'tod_set_category'; category: TodCategory }
         | { kind: 'tod_choose'; choice: TodChoice }
-        | { kind: 'tod_resolve'; outcome: TodOutcome }
-        | { kind: 'tod_add_prompt'; promptType: TodChoice; category: Exclude<TodCategory, 'all'>; text: string }
+        | { kind: 'tod_submit'; answerType: TodAnswerType; text?: string; mediaUrl?: string }
+        | { kind: 'tod_vote'; vote: 'pass' | 'fail' }
+        | { kind: 'tod_skip' }
+        | { kind: 'tod_chat'; text: string }
+        | { kind: 'tod_add_prompt'; promptType: TodChoice; category: TodCategory; text: string }
         | { kind: 'tod_reaction'; emoji: string }
         | { kind: 'tod_end_game' };
     }

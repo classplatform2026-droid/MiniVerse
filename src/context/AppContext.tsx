@@ -282,7 +282,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (msg.state.gameId !== 'truth-or-dare' && msg.state.phase === 'starting') {
             setLastMatchMeta(null);
             setOpponentDisconnectedSec(null);
-          } else if (msg.state.gameId === 'truth-or-dare' && msg.state.turn === 0 && msg.state.phase === 'idle') {
+          } else if (msg.state.gameId === 'truth-or-dare' && msg.state.turn <= 1 && msg.state.phase === 'idle') {
             setLastMatchMeta(null);
             setOpponentDisconnectedSec(null);
           }

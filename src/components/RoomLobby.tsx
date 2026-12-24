@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { ArrowLeft, Check, Copy, Globe, Lock, Play, Send, Users } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { GAME_REGISTRY } from '../shared/games';
+import { GAME_REGISTRY, TOD_CATEGORIES } from '../shared/games';
+import type { TodCategory } from '../shared/types';
 import { Avatar } from './Avatar';
 
 export function RoomLobby() {
@@ -13,9 +14,11 @@ export function RoomLobby() {
     setReady,
     startRoomMatch,
     inviteFriend,
+    sendWs,
     pushToast,
   } = useApp();
   const [copied, setCopied] = useState(false);
+  const [nameDraft, setNameDraft] = useState(user?.username ?? '');
 
   if (!activeRoom || !user) return null;
 
@@ -111,9 +114,77 @@ export function RoomLobby() {
           </button>
         </div>
 
-        {/* Party Grid (Truth or Dare) vs 1v1 Versus Stage (Quiz / RPS) */}
+        {/* Party Category & Name Setup + Player Grid (Truth or Dare) vs 1v1 Versus Stage */}
         {isParty ? (
-          <div className="relative z-10 py-8">
+          <div className="relative z-10 py-6 space-y-6">
+            {/* Category Picker + Quick Display Name */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pb-5 border-b border-white/[0.07]">
+              <div>
+                <p className="text-[11px] font-semibold text-zinc-400 mb-2">
+                  {isHost ? 'ক্যাটাগরি বেছে নিন' : 'ক্যাটাগরি'}
+                </p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {TOD_CATEGORIES.map((cat) => {
+                    const selected = (activeRoom.todCategory ?? 'funny') === cat.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        disabled={!isHost}
+                        onClick={() =>
+                          sendWs({
+                            type: 'room:set_category',
+                            category: cat.id as TodCategory,
+                          })
+                        }
+                        className={`h-10 rounded-xl text-xs font-semibold transition-all ${
+                          selected
+                            ? 'bg-rose-500/20 border border-rose-400/55 text-rose-200'
+                            : 'bg-[#0b0d13] border border-white/[0.08] text-zinc-400 hover:text-white'
+                        } ${isHost ? 'cursor-pointer' : 'cursor-default'}`}
+                      >
+                        {cat.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = nameDraft.trim();
+                  if (clean.length < 3) {
+                    pushToast('error', 'Name must be at least 3 characters.');
+                    return;
+                  }
+                  sendWs({ type: 'room:update_name', username: clean });
+                  pushToast('success', 'Name updated.');
+                }}
+              >
+                <label className="block text-[11px] font-semibold text-zinc-400 mb-2">
+                  আপনার নাম
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    minLength={3}
+                    maxLength={18}
+                    value={nameDraft}
+                    onChange={(e) => setNameDraft(e.target.value)}
+                    placeholder="Your name"
+                    className="flex-1 min-w-0 h-10 px-3 rounded-xl bg-[#0b0d13] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-[#f4b942]"
+                  />
+                  <button
+                    type="submit"
+                    className="h-10 px-3.5 rounded-xl mv-btn-secondary text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    Save
+                  </button>
+                </div>
+              </form>
+            </div>
+
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
               {activeRoom.players.map((p) => {
                 const isRoomHost = p.id === activeRoom.hostId;

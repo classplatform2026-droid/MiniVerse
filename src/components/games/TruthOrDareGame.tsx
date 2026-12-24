@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Camera,
   Check,
+  Clock,
   Crown,
   Flame,
+  MessageCircle,
   MessageCircleQuestion,
+  Mic,
   Plus,
   RotateCcw,
+  Send,
   SkipForward,
   Sparkles,
+  Square,
+  ThumbsDown,
+  ThumbsUp,
   Trophy,
   X,
 } from 'lucide-react';
@@ -18,133 +26,144 @@ import { TOD_CATEGORIES, TOD_REACTIONS } from '../../shared/games';
 import type { RoomPlayer, TodCategory, TodChoice, TodMatchState } from '../../shared/types';
 import { Avatar } from '../Avatar';
 
-const WHEEL_PALETTE = [
-  { fill: '#1b1828', accent: '#f43f5e' },
-  { fill: '#151926', accent: '#f4b942' },
-  { fill: '#181c2c', accent: '#6366f1' },
-  { fill: '#14201f', accent: '#10b981' },
-  { fill: '#221721', accent: '#ec4899' },
-  { fill: '#1f1c18', accent: '#f59e0b' },
-  { fill: '#161b26', accent: '#38bdf8' },
-  { fill: '#1b1828', accent: '#a78bfa' },
-];
-
-function polarToCartesian(cx: number, cy: number, r: number, angleDeg: number) {
-  const rad = ((angleDeg - 90) * Math.PI) / 180;
-  return {
-    x: cx + r * Math.cos(rad),
-    y: cy + r * Math.sin(rad),
-  };
+function compressImageToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read photo.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file.'));
+      img.onload = () => {
+        const maxDim = 800;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const ratio = Math.min(maxDim / width, maxDim / height);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas unavailable.'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const out = canvas.toDataURL('image/jpeg', 0.72);
+        if (out.length > 680_000) {
+          resolve(canvas.toDataURL('image/jpeg', 0.52));
+        } else {
+          resolve(out);
+        }
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
-function buildWedgePath(cx: number, cy: number, r: number, startAngle: number, endAngle: number): string {
-  const start = polarToCartesian(cx, cy, r, endAngle);
-  const end = polarToCartesian(cx, cy, r, startAngle);
-  const largeArc = endAngle - startAngle <= 180 ? 0 : 1;
-  return `M ${cx} ${cy} L ${start.x} ${start.y} A ${r} ${r} 0 ${largeArc} 0 ${end.x} ${end.y} Z`;
-}
-
-function SpinWheel({
+function SpinBottleTable({
   players,
   spinAngle,
   spinning,
   canSpin,
+  selectedPlayerId,
   onSpin,
 }: {
   players: RoomPlayer[];
   spinAngle: number;
   spinning: boolean;
   canSpin: boolean;
+  selectedPlayerId: string | null;
   onSpin: () => void;
 }) {
   const count = Math.max(1, players.length);
   const segAngle = 360 / count;
-  const size = 320;
-  const cx = size / 2;
-  const cy = size / 2;
-  const radius = 144;
 
   return (
-    <div className="relative flex flex-col items-center">
-      {/* Top Pointer Needle */}
-      <div className="relative z-20 -mb-3.5 drop-shadow-[0_6px_12px_rgba(244,185,66,0.5)]">
-        <svg viewBox="0 0 36 32" className="w-8 h-7" fill="none">
-          <path
-            d="M18 30L4 4H32L18 30Z"
-            fill="#f4b942"
-            stroke="#08090d"
-            strokeWidth="2.5"
-            strokeLinejoin="round"
-          />
-          <circle cx="18" cy="11" r="3" fill="#08090d" />
-        </svg>
-      </div>
+    <div className="relative w-[min(82vw,330px)] h-[min(82vw,330px)] sm:w-[340px] sm:h-[340px] mx-auto flex items-center justify-center">
+      {/* Table Surface Ring */}
+      <div className="absolute inset-4 rounded-full bg-gradient-to-b from-[#171a26] to-[#0d0f17] border border-white/[0.1] shadow-[inset_0_12px_40px_rgba(0,0,0,0.85),0_20px_55px_-25px_rgba(244,63,94,0.45)]" />
+      <div className="absolute inset-11 rounded-full border border-dashed border-white/[0.08]" />
 
-      {/* Outer Ring Glow */}
-      <div className="relative rounded-full p-2.5 bg-gradient-to-b from-white/[0.12] to-white/[0.03] border border-white/[0.1] shadow-[0_24px_65px_-20px_rgba(0,0,0,0.95)]">
+      {/* Players Seated Around the Table */}
+      {players.map((p, idx) => {
+        const angleDeg = idx * segAngle;
+        const rad = ((angleDeg - 90) * Math.PI) / 180;
+        const xPct = 50 + Math.cos(rad) * 41;
+        const yPct = 50 + Math.sin(rad) * 41;
+        const isPicked = !spinning && selectedPlayerId === p.id;
+        return (
+          <div
+            key={p.id}
+            style={{ left: `${xPct}%`, top: `${yPct}%` }}
+            className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-10 w-16"
+          >
+            <Avatar
+              avatarId={p.avatarId}
+              username={p.username}
+              size="sm"
+              status={p.connected ? 'online' : 'offline'}
+              showStatusDot
+              className={`transition-all ${
+                isPicked ? 'ring-2 ring-[#f4b942] scale-110 shadow-[0_0_18px_rgba(244,185,66,0.55)]' : 'ring-1 ring-white/15'
+              }`}
+            />
+            <span className="mt-1 text-[10.5px] font-semibold text-zinc-200 bg-[#090a0f]/85 px-1.5 py-0.5 rounded-md truncate max-w-[68px]">
+              {p.username}
+            </span>
+          </div>
+        );
+      })}
+
+      {/* Rotating Virtual Glass Bottle */}
+      <button
+        type="button"
+        disabled={!canSpin || spinning}
+        onClick={onSpin}
+        aria-label="Spin the bottle"
+        className={`relative z-20 w-28 h-28 flex items-center justify-center rounded-full focus:outline-none ${
+          canSpin && !spinning ? 'cursor-pointer hover:scale-105 active:scale-95 transition-transform' : 'cursor-default'
+        }`}
+      >
         <div
-          className="relative w-[min(74vw,300px)] h-[min(74vw,300px)] sm:w-[320px] sm:h-[320px] rounded-full overflow-hidden"
+          className="w-full h-full flex items-center justify-center"
           style={{
             transform: `rotate(${spinAngle}deg)`,
             transition: spinning
-              ? 'transform 4.2s cubic-bezier(0.12, 0.86, 0.16, 1)'
+              ? 'transform 3.8s cubic-bezier(0.12, 0.86, 0.16, 1)'
               : 'transform 0.35s ease-out',
           }}
         >
-          <svg viewBox={`0 0 ${size} ${size}`} className="w-full h-full">
-            {players.map((p, idx) => {
-              const start = idx * segAngle;
-              const end = start + segAngle;
-              const mid = start + segAngle / 2;
-              const palette = WHEEL_PALETTE[idx % WHEEL_PALETTE.length];
-              const labelPos = polarToCartesian(cx, cy, radius * 0.62, mid);
-              const shortName = p.username.length > 10 ? `${p.username.slice(0, 9)}…` : p.username;
-              const dotPos = polarToCartesian(cx, cy, radius * 0.91, mid);
-
-              return (
-                <g key={p.id}>
-                  <path
-                    d={buildWedgePath(cx, cy, radius, start, end)}
-                    fill={palette.fill}
-                    stroke="rgba(255,255,255,0.12)"
-                    strokeWidth="1.5"
-                  />
-                  {/* Accent outer edge stripe */}
-                  <circle cx={dotPos.x} cy={dotPos.y} r="4.2" fill={palette.accent} />
-                  {/* Player name */}
-                  <text
-                    x={labelPos.x}
-                    y={labelPos.y}
-                    fill="#f4f4f6"
-                    fontSize={count > 6 ? '11.5' : '13'}
-                    fontWeight="600"
-                    textAnchor="middle"
-                    dominantBaseline="middle"
-                    transform={`rotate(${mid - 90}, ${labelPos.x}, ${labelPos.y})`}
-                  >
-                    {shortName}
-                  </text>
-                </g>
-              );
-            })}
-            <circle cx={cx} cy={cy} r={radius} fill="none" stroke="rgba(244,185,66,0.35)" strokeWidth="2.5" />
+          <svg viewBox="0 0 80 140" className="w-[62px] h-[112px] sm:w-[68px] sm:h-[124px] drop-shadow-[0_12px_20px_rgba(0,0,0,0.8)]">
+            {/* Bottle neck & cap (points up to 12 o'clock) */}
+            <rect x="33" y="4" width="14" height="10" rx="3" fill="#f4b942" />
+            <path
+              d="M34 14 H46 L48 42 C56 48 60 58 60 72 V116 C60 126 53 132 40 132 C27 132 20 126 20 116 V72 C20 58 24 48 32 42 Z"
+              fill="url(#todBottleGrad)"
+              stroke="rgba(255,255,255,0.28)"
+              strokeWidth="2"
+            />
+            {/* Glass shine */}
+            <path d="M30 56 C27 68 27 98 29 116" stroke="rgba(255,255,255,0.35)" strokeWidth="3" strokeLinecap="round" fill="none" />
+            {/* Center label */}
+            <rect x="24" y="76" width="32" height="24" rx="5" fill="#090a0f" opacity="0.88" />
+            <text x="40" y="92" textAnchor="middle" fill="#f4b942" fontSize="11" fontWeight="700" fontFamily="sans-serif">
+              T/D
+            </text>
+            {/* Pointer glow on cap */}
+            <circle cx="40" cy="9" r="3" fill="#08090d" />
+            <defs>
+              <linearGradient id="todBottleGrad" x1="20" y1="14" x2="60" y2="132" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#fb7185" />
+                <stop offset="52%" stopColor="#be123c" />
+                <stop offset="100%" stopColor="#4c0519" />
+              </linearGradient>
+            </defs>
           </svg>
         </div>
-
-        {/* Center Spin Trigger Hub */}
-        <button
-          type="button"
-          disabled={!canSpin || spinning}
-          onClick={onSpin}
-          className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[78px] h-[78px] rounded-full border-4 border-[#08090d] font-display text-sm font-bold tracking-wider transition-all flex items-center justify-center shadow-2xl ${
-            canSpin && !spinning
-              ? 'bg-gradient-to-b from-[#f8c658] to-[#e9aa2d] text-[#090a0e] hover:scale-105 active:scale-95 cursor-pointer'
-              : 'bg-[#171a24] text-zinc-400 cursor-default'
-          }`}
-        >
-          {spinning ? '...' : 'SPIN'}
-        </button>
-      </div>
+      </button>
     </div>
   );
 }
@@ -161,13 +180,31 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
     pushToast,
   } = useApp();
 
+  const [now, setNow] = useState(Date.now());
+  const [answerText, setAnswerText] = useState('');
+  const [chatText, setChatText] = useState('');
   const [showAddPrompt, setShowAddPrompt] = useState(false);
   const [newType, setNewType] = useState<TodChoice>('truth');
-  const [newCat, setNewCat] = useState<Exclude<TodCategory, 'all'>>('funny');
+  const [newCat, setNewCat] = useState<TodCategory>(state.selectedCategory);
   const [newText, setNewText] = useState('');
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recordSec, setRecordSec] = useState(0);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const lastSpinNonceRef = useRef(state.spinNonce);
   const lastPhaseRef = useRef(state.phase);
+
+  // Sync clock tick for smooth countdown timer
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(id);
+  }, []);
 
   useEffect(() => {
     if (state.spinNonce !== lastSpinNonceRef.current) {
@@ -176,26 +213,55 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
     }
     if (lastPhaseRef.current !== state.phase) {
       if (state.phase === 'choose') sfx.correct();
-      else if (state.phase === 'challenge') sfx.tap();
+      else if (state.phase === 'respond') {
+        sfx.tap();
+        setAnswerText('');
+      } else if (state.phase === 'voting') sfx.lockIn();
       else if (state.phase === 'turn_result') {
-        if (state.lastOutcome === 'completed') sfx.correct();
+        if (state.lastOutcome === 'passed') sfx.correct();
         else sfx.tap();
-      } else if (state.phase === 'finished') {
-        sfx.win();
-      }
+      } else if (state.phase === 'finished') sfx.win();
       lastPhaseRef.current = state.phase;
     }
   }, [state.spinNonce, state.phase, state.lastOutcome]);
 
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [state.chatMessages.length]);
+
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+    };
+  }, []);
+
   if (!user || !activeRoom) return null;
 
   const players = activeRoom.players;
-  const isHost = activeRoom.hostId === user.id;
+  const effectiveHostId = state.hostId || activeRoom.hostId;
+  const isHost = effectiveHostId === user.id;
   const selectedPlayer = players.find((p) => p.id === state.selectedPlayerId) ?? null;
   const spinnerPlayer = players.find((p) => p.id === state.spinnerPlayerId) ?? null;
   const isMySpinTurn = user.id === state.spinnerPlayerId || isHost;
-  const isMyChallenge = user.id === state.selectedPlayerId;
-  const canResolve = isMyChallenge || isHost;
+  const isMyTurn = user.id === state.selectedPlayerId;
+  const myStats = state.playerStats[user.id];
+  const mySkipsLeft = myStats?.skipsLeft ?? state.maxSkipsPerPlayer;
+  const myVote = state.votes[user.id];
+
+  const remainingMs = state.phaseEndsAt > 0 ? Math.max(0, state.phaseEndsAt - now) : 0;
+  const remainingSec = Math.ceil(remainingMs / 1000);
+  const totalPhaseMs =
+    state.phase === 'respond' ? 60000 : state.phase === 'choose' || state.phase === 'voting' ? 30000 : 1;
+  const timerPct = state.phaseEndsAt > 0 ? Math.min(100, Math.round((remainingMs / totalPhaseMs) * 100)) : 0;
+
+  const passCount = Object.values(state.votes).filter((v) => v === 'pass').length;
+  const failCount = Object.values(state.votes).filter((v) => v === 'fail').length;
+  const totalVoteCount = passCount + failCount;
+  const livePassPct = totalVoteCount > 0 ? Math.round((passCount / totalVoteCount) * 100) : 0;
+  const maxRoundPts = state.selectedChoice === 'dare' ? 20 : 10;
 
   const rankedPlayers = [...players].sort(
     (a, b) => (state.playerStats[b.id]?.score ?? 0) - (state.playerStats[a.id]?.score ?? 0),
@@ -206,21 +272,119 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
     sendWs({ type: 'game:action', action: { kind: 'tod_spin' } });
   };
 
-  const handleCategory = (cat: TodCategory) => {
-    sfx.tap();
-    sendWs({ type: 'game:action', action: { kind: 'tod_set_category', category: cat } });
-  };
-
   const handleChoice = (choice: TodChoice) => {
-    if (!isMyChallenge) return;
+    if (!isMyTurn) return;
     sfx.lockIn();
     sendWs({ type: 'game:action', action: { kind: 'tod_choose', choice } });
   };
 
-  const handleResolve = (outcome: 'completed' | 'skipped' | 'passed') => {
-    if (!canResolve) return;
+  const handleSubmitText = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = answerText.trim();
+    if (!cleaned || !isMyTurn) return;
+    sfx.lockIn();
+    sendWs({ type: 'game:action', action: { kind: 'tod_submit', answerType: 'text', text: cleaned } });
+    setAnswerText('');
+  };
+
+  const handlePhotoPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !isMyTurn) return;
+    setUploadingPhoto(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(file);
+      sendWs({ type: 'game:action', action: { kind: 'tod_submit', answerType: 'photo', mediaUrl: dataUrl } });
+      sfx.lockIn();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Photo upload failed.');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
+
+  const stopRecording = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    setRecording(false);
+  };
+
+  const startVoiceRecording = async () => {
+    if (!isMyTurn || recording) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      pushToast('error', 'Voice recording is not supported on this browser.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : '';
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      mediaChunksRef.current = [];
+      setRecordSec(0);
+      setRecording(true);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) mediaChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(mediaChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size > 480_000) {
+          pushToast('error', 'Voice note too long — keep it under 12 seconds.');
+          return;
+        }
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const url = String(reader.result || '');
+          if (url.startsWith('data:audio/')) {
+            sendWs({ type: 'game:action', action: { kind: 'tod_submit', answerType: 'voice', mediaUrl: url } });
+            sfx.lockIn();
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      recorder.start();
+      let sec = 0;
+      recordTimerRef.current = setInterval(() => {
+        sec += 1;
+        setRecordSec(sec);
+        if (sec >= 12) stopRecording();
+      }, 1000);
+    } catch {
+      pushToast('error', 'Microphone permission denied.');
+      setRecording(false);
+    }
+  };
+
+  const handleSkip = () => {
+    if ((!isMyTurn && !isHost) || (isMyTurn && mySkipsLeft <= 0)) return;
     sfx.tap();
-    sendWs({ type: 'game:action', action: { kind: 'tod_resolve', outcome } });
+    sendWs({ type: 'game:action', action: { kind: 'tod_skip' } });
+  };
+
+  const handleVote = (vote: 'pass' | 'fail') => {
+    if (isMyTurn) return;
+    sfx.tap();
+    sendWs({ type: 'game:action', action: { kind: 'tod_vote', vote } });
+  };
+
+  const handleChatSend = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = chatText.trim();
+    if (!cleaned) return;
+    sendWs({ type: 'game:action', action: { kind: 'tod_chat', text: cleaned } });
+    setChatText('');
   };
 
   const handleReaction = (emoji: string) => {
@@ -241,12 +405,14 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
     });
     setNewText('');
     setShowAddPrompt(false);
-    pushToast('success', 'Custom question added to this room.');
+    pushToast('success', 'Custom question added.');
   };
 
+  const showTimerBar = state.phase === 'choose' || state.phase === 'respond' || state.phase === 'voting';
+
   return (
-    <div className="space-y-5 animate-fade-in-up relative">
-      {/* Floating Live Reactions Overlay */}
+    <div className="space-y-4 animate-fade-in-up relative">
+      {/* Floating Live Reactions */}
       {todReactions.length > 0 && (
         <div className="pointer-events-none fixed bottom-[76px] md:bottom-8 right-3 sm:right-6 z-40 flex flex-col-reverse items-end gap-2">
           {todReactions.map((r) => (
@@ -262,38 +428,37 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
       )}
 
       {/* Top Match Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <button
           type="button"
           onClick={leaveRoom}
           className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
-          <span>Exit room</span>
+          <span>Exit</span>
         </button>
 
-        <div className="flex items-center gap-3 text-xs text-zinc-400 font-mono tabular-nums">
-          <span className="text-rose-400 font-semibold">Truth or Dare</span>
+        <div className="flex items-center gap-2 text-xs text-zinc-400 font-mono tabular-nums">
+          <span className="text-rose-400 font-semibold capitalize">{state.selectedCategory}</span>
           <span>·</span>
           <span>
-            Turn {Math.min(state.turn, state.maxTurns)}/{state.maxTurns}
+            Round {Math.min(state.turn, state.maxTurns)}/{state.maxTurns}
           </span>
-          {state.customPromptsCount > 0 && (
-            <>
-              <span>·</span>
-              <span className="text-[#f4b942]">{state.customPromptsCount} custom</span>
-            </>
-          )}
+          <span>·</span>
+          <span className="text-[#f4b942]">Skip: {mySkipsLeft}</span>
         </div>
 
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowAddPrompt(true)}
-            className="h-9 px-3.5 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            onClick={() => {
+              setNewCat(state.selectedCategory);
+              setShowAddPrompt(true);
+            }}
+            className="h-9 px-3 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center gap-1 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5 text-[#f4b942]" />
-            <span>Add Question</span>
+            <span className="hidden sm:inline">Add Prompt</span>
           </button>
           {isHost && state.phase !== 'finished' && (
             <button
@@ -307,17 +472,22 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
         </div>
       </div>
 
-      {/* Category Filter Bar */}
-      {state.phase !== 'finished' && (
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+      {/* Category Switcher (Host only) */}
+      {isHost && state.phase !== 'finished' && (
+        <div className="flex items-center gap-1.5">
           {TOD_CATEGORIES.map((cat) => {
             const active = state.selectedCategory === cat.id;
             return (
               <button
                 key={cat.id}
                 type="button"
-                onClick={() => handleCategory(cat.id)}
-                className={`h-10 sm:h-9 px-3.5 sm:px-4 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                onClick={() =>
+                  sendWs({
+                    type: 'game:action',
+                    action: { kind: 'tod_set_category', category: cat.id as TodCategory },
+                  })
+                }
+                className={`h-9 px-3.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                   active
                     ? 'bg-rose-500/20 border border-rose-400/50 text-rose-200'
                     : 'bg-[#0f1117] border border-white/[0.07] text-zinc-400 hover:text-white'
@@ -330,271 +500,495 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
         </div>
       )}
 
-      {/* Main Arena + Player List Split */}
-      <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4 sm:gap-6 items-start">
-        {/* Left: Spinning Wheel / Challenge Stage */}
-        <div className="rounded-3xl mv-panel p-4 sm:p-8 min-h-[390px] sm:min-h-[450px] flex flex-col items-center justify-center relative overflow-hidden">
+      {/* Main Layout */}
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4 sm:gap-5 items-start">
+        {/* Left: Virtual Bottle & Active Stage */}
+        <div className="rounded-3xl mv-panel p-4 sm:p-7 min-h-[420px] sm:min-h-[470px] flex flex-col justify-between relative overflow-hidden">
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-[480px] h-[220px] rounded-full blur-3xl opacity-18 bg-rose-500"
+            className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-[480px] h-[220px] rounded-full blur-3xl opacity-16 bg-rose-500"
           />
 
-          {/* IDLE & SPINNING */}
-          {(state.phase === 'idle' || state.phase === 'spinning') && (
-            <div className="relative z-10 flex flex-col items-center w-full">
-              <div className="text-center mb-5">
-                <p className="text-xs font-mono text-rose-300">
-                  {state.phase === 'spinning'
-                    ? 'Selecting random player...'
-                    : isMySpinTurn
-                      ? 'Your turn to spin'
-                      : `Waiting for ${spinnerPlayer?.username ?? 'host'} to spin`}
-                </p>
-                <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1">
-                  {state.phase === 'spinning' ? 'Who is next?' : 'Spin the Wheel'}
-                </h2>
-              </div>
-
-              <SpinWheel
-                players={players}
-                spinAngle={state.spinAngle}
-                spinning={state.phase === 'spinning'}
-                canSpin={state.phase === 'idle' && isMySpinTurn}
-                onSpin={handleSpin}
-              />
-
-              {state.phase === 'idle' && isMySpinTurn && (
-                <button
-                  type="button"
-                  onClick={handleSpin}
-                  className="mt-6 h-11 px-7 rounded-xl mv-btn-primary text-sm font-bold flex items-center gap-2 cursor-pointer"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  <span>Spin Now</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* CHOOSE TRUTH OR DARE */}
-          {state.phase === 'choose' && selectedPlayer && (
-            <div className="relative z-10 w-full max-w-lg text-center animate-pop-in">
-              <Avatar
-                avatarId={selectedPlayer.avatarId}
-                username={selectedPlayer.username}
-                size="xl"
-                className="mx-auto ring-2 ring-[#f4b942]/60"
-              />
-              <h2 className="mt-4 font-display text-3xl font-bold text-white">
-                {selectedPlayer.username}
-              </h2>
-              <p className="mt-1 text-sm text-zinc-400">
-                {isMyChallenge ? 'Choose your challenge' : 'Choosing Truth or Dare...'}
-              </p>
-
-              <div className="mt-8 grid grid-cols-2 gap-4">
-                <button
-                  type="button"
-                  disabled={!isMyChallenge}
-                  onClick={() => handleChoice('truth')}
-                  className={`p-7 rounded-2xl border text-center transition-all flex flex-col items-center gap-3 ${
-                    isMyChallenge
-                      ? 'bg-indigo-500/15 border-indigo-400/50 hover:bg-indigo-500/25 text-white cursor-pointer active:scale-[0.98]'
-                      : 'bg-[#0f121a] border-white/[0.06] text-zinc-500 cursor-default'
+          {/* Server-Synced Timer Bar */}
+          {showTimerBar && (
+            <div className="relative z-10 mb-4">
+              <div className="flex items-center justify-between text-xs font-mono mb-1.5">
+                <span className="text-zinc-400">
+                  {state.phase === 'choose'
+                    ? 'বাছাই করার সময়'
+                    : state.phase === 'respond'
+                      ? 'উত্তর / Dare করার সময়'
+                      : 'ভোট দেওয়ার সময়'}
+                </span>
+                <span
+                  className={`flex items-center gap-1 font-bold tabular-nums ${
+                    remainingSec <= 10 ? 'text-rose-400' : remainingSec <= 20 ? 'text-[#f4b942]' : 'text-emerald-400'
                   }`}
                 >
-                  <MessageCircleQuestion className="w-9 h-9 text-indigo-300" />
-                  <span className="font-display text-xl font-bold">Truth</span>
-                  <span className="text-xs font-mono text-zinc-400">+15 pts</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!isMyChallenge}
-                  onClick={() => handleChoice('dare')}
-                  className={`p-7 rounded-2xl border text-center transition-all flex flex-col items-center gap-3 ${
-                    isMyChallenge
-                      ? 'bg-rose-500/15 border-rose-400/50 hover:bg-rose-500/25 text-white cursor-pointer active:scale-[0.98]'
-                      : 'bg-[#0f121a] border-white/[0.06] text-zinc-500 cursor-default'
-                  }`}
-                >
-                  <Flame className="w-9 h-9 text-rose-400" />
-                  <span className="font-display text-xl font-bold">Dare</span>
-                  <span className="text-xs font-mono text-zinc-400">+25 pts</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* ACTIVE CHALLENGE CARD */}
-          {state.phase === 'challenge' && selectedPlayer && state.currentPrompt && (
-            <div className="relative z-10 w-full max-w-xl animate-pop-in">
-              <div className="flex items-center justify-between gap-3 mb-5">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Avatar avatarId={selectedPlayer.avatarId} username={selectedPlayer.username} size="sm" />
-                  <span className="text-sm font-semibold text-white truncate">
-                    {selectedPlayer.username}
-                  </span>
-                </div>
-                <span className="text-xs font-mono capitalize text-zinc-400">
-                  <span className={state.selectedChoice === 'dare' ? 'text-rose-400 font-semibold' : 'text-indigo-300 font-semibold'}>
-                    {state.selectedChoice}
-                  </span>
-                  {' · '}
-                  {state.currentPrompt.category}
+                  <Clock className="w-3.5 h-3.5" />
+                  {remainingSec}s
                 </span>
               </div>
+              <div className="h-2 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    remainingSec <= 10 ? 'bg-rose-500' : remainingSec <= 20 ? 'bg-[#f4b942]' : 'bg-emerald-400'
+                  }`}
+                  style={{ width: `${timerPct}%` }}
+                />
+              </div>
+            </div>
+          )}
 
-              <div
-                className={`rounded-2xl p-7 sm:p-9 border text-center ${
-                  state.selectedChoice === 'dare'
-                    ? 'bg-rose-500/[0.07] border-rose-400/35'
-                    : 'bg-indigo-500/[0.07] border-indigo-400/35'
-                }`}
-              >
-                <p className="font-display text-xl sm:text-2xl font-bold text-white leading-snug">
-                  {state.currentPrompt.text}
+          {/* Stage Content */}
+          <div className="relative z-10 flex-1 flex flex-col items-center justify-center">
+            {/* IDLE & SPINNING: Virtual Bottle */}
+            {(state.phase === 'idle' || state.phase === 'spinning') && (
+              <div className="flex flex-col items-center w-full">
+                <div className="text-center mb-3">
+                  <p className="text-xs font-mono text-rose-300">
+                    {state.phase === 'spinning'
+                      ? 'বোতল ঘুরছে...'
+                      : isMySpinTurn
+                        ? 'বোতলটি ঘোরান'
+                        : `${spinnerPlayer?.username ?? 'Host'} বোতল ঘোরাচ্ছেন...`}
+                  </p>
+                  <h2 className="font-display text-2xl font-bold text-white mt-0.5">
+                    {state.phase === 'spinning' ? 'কার পালা?' : 'Spin the Bottle'}
+                  </h2>
+                </div>
+
+                <SpinBottleTable
+                  players={players}
+                  spinAngle={state.spinAngle}
+                  spinning={state.phase === 'spinning'}
+                  canSpin={state.phase === 'idle' && isMySpinTurn}
+                  selectedPlayerId={state.selectedPlayerId}
+                  onSpin={handleSpin}
+                />
+
+                {state.phase === 'idle' && isMySpinTurn && (
+                  <button
+                    type="button"
+                    onClick={handleSpin}
+                    className="mt-4 h-11 px-7 rounded-xl mv-btn-primary text-sm font-bold flex items-center gap-2 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>বোতল ঘোরাও</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* CHOOSE TRUTH OR DARE */}
+            {state.phase === 'choose' && selectedPlayer && (
+              <div className="w-full max-w-md text-center animate-pop-in">
+                <Avatar
+                  avatarId={selectedPlayer.avatarId}
+                  username={selectedPlayer.username}
+                  size="xl"
+                  className="mx-auto ring-2 ring-[#f4b942]/60"
+                />
+                <h2 className="mt-3 font-display text-2xl sm:text-3xl font-bold text-white">
+                  {selectedPlayer.username}
+                </h2>
+                <p className="mt-1 text-sm text-zinc-400">
+                  {isMyTurn ? 'Truth নাকি Dare বেছে নিন!' : 'Truth বা Dare বাছছে...'}
                 </p>
-                {state.currentPrompt.isCustom && (
-                  <p className="mt-3 text-[11px] font-mono text-[#f4b942]">
-                    Custom · by {state.currentPrompt.addedBy}
+
+                <div className="mt-6 grid grid-cols-2 gap-3.5">
+                  <button
+                    type="button"
+                    disabled={!isMyTurn}
+                    onClick={() => handleChoice('truth')}
+                    className={`p-6 rounded-2xl border text-center transition-all flex flex-col items-center gap-2.5 ${
+                      isMyTurn
+                        ? 'bg-indigo-500/15 border-indigo-400/50 hover:bg-indigo-500/25 text-white cursor-pointer active:scale-95'
+                        : 'bg-[#0f121a] border-white/[0.06] text-zinc-500 cursor-default'
+                    }`}
+                  >
+                    <MessageCircleQuestion className="w-8 h-8 text-indigo-300" />
+                    <span className="font-display text-xl font-bold">Truth</span>
+                    <span className="text-[11px] font-mono text-zinc-400">+10 pts</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!isMyTurn}
+                    onClick={() => handleChoice('dare')}
+                    className={`p-6 rounded-2xl border text-center transition-all flex flex-col items-center gap-2.5 ${
+                      isMyTurn
+                        ? 'bg-rose-500/15 border-rose-400/50 hover:bg-rose-500/25 text-white cursor-pointer active:scale-95'
+                        : 'bg-[#0f121a] border-white/[0.06] text-zinc-500 cursor-default'
+                    }`}
+                  >
+                    <Flame className="w-8 h-8 text-rose-400" />
+                    <span className="font-display text-xl font-bold">Dare</span>
+                    <span className="text-[11px] font-mono text-zinc-400">+20 pts</span>
+                  </button>
+                </div>
+
+                {(isMyTurn || isHost) && (
+                  <button
+                    type="button"
+                    disabled={isMyTurn && mySkipsLeft <= 0}
+                    onClick={handleSkip}
+                    className="mt-4 h-10 px-5 rounded-xl mv-btn-secondary text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                  >
+                    <SkipForward className="w-3.5 h-3.5" />
+                    <span>Skip (-25 pts · {mySkipsLeft} বাকি)</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* RESPOND: Truth text OR Dare photo/voice/Done */}
+            {state.phase === 'respond' && selectedPlayer && state.currentPrompt && (
+              <div className="w-full max-w-xl animate-pop-in">
+                <div className="flex items-center justify-between gap-2 mb-3.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Avatar avatarId={selectedPlayer.avatarId} username={selectedPlayer.username} size="sm" />
+                    <span className="text-sm font-semibold text-white truncate">
+                      {selectedPlayer.username}
+                    </span>
+                  </div>
+                  <span
+                    className={`text-xs font-mono font-bold uppercase ${
+                      state.selectedChoice === 'dare' ? 'text-rose-400' : 'text-indigo-300'
+                    }`}
+                  >
+                    {state.selectedChoice} · {state.currentPrompt.category}
+                  </span>
+                </div>
+
+                <div
+                  className={`rounded-2xl p-6 sm:p-7 border text-center ${
+                    state.selectedChoice === 'dare'
+                      ? 'bg-rose-500/[0.08] border-rose-400/35'
+                      : 'bg-indigo-500/[0.08] border-indigo-400/35'
+                  }`}
+                >
+                  <p className="font-display text-lg sm:text-2xl font-bold text-white leading-snug">
+                    {state.currentPrompt.text}
+                  </p>
+                </div>
+
+                {isMyTurn ? (
+                  <div className="mt-5 space-y-3">
+                    {state.selectedChoice === 'truth' ? (
+                      <form onSubmit={handleSubmitText} className="space-y-2.5">
+                        <textarea
+                          rows={3}
+                          maxLength={300}
+                          required
+                          value={answerText}
+                          onChange={(e) => setAnswerText(e.target.value)}
+                          placeholder="আপনার Truth-এর উত্তর এখানে লিখুন..."
+                          className="w-full p-3.5 rounded-xl bg-[#0b0d13] border border-white/[0.12] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#f4b942] resize-none"
+                        />
+                        <div className="flex gap-2.5">
+                          <button
+                            type="submit"
+                            className="flex-1 h-12 rounded-xl mv-btn-primary text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <Send className="w-4 h-4" />
+                            <span>উত্তর পাঠান</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={mySkipsLeft <= 0}
+                            onClick={handleSkip}
+                            className="h-12 px-4 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                          >
+                            <SkipForward className="w-4 h-4" />
+                            <span>Skip (-25)</span>
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={handlePhotoPicked}
+                        />
+                        <div className="grid grid-cols-3 gap-2.5">
+                          <button
+                            type="button"
+                            disabled={uploadingPhoto || recording}
+                            onClick={() => fileInputRef.current?.click()}
+                            className="h-14 rounded-xl mv-btn-secondary text-xs font-semibold flex flex-col items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+                          >
+                            <Camera className="w-4 h-4 text-[#f4b942]" />
+                            <span>{uploadingPhoto ? 'Uploading...' : 'ছবি'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={recording ? stopRecording : startVoiceRecording}
+                            className={`h-14 rounded-xl text-xs font-semibold flex flex-col items-center justify-center gap-1 cursor-pointer border transition-all ${
+                              recording
+                                ? 'bg-rose-500/25 border-rose-400 text-rose-200 animate-pulse'
+                                : 'mv-btn-secondary text-white'
+                            }`}
+                          >
+                            {recording ? (
+                              <>
+                                <Square className="w-4 h-4 fill-current" />
+                                <span>Stop ({recordSec}s)</span>
+                              </>
+                            ) : (
+                              <>
+                                <Mic className="w-4 h-4 text-rose-400" />
+                                <span>ভয়েস</span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={recording}
+                            onClick={() => {
+                              sfx.lockIn();
+                              sendWs({ type: 'game:action', action: { kind: 'tod_submit', answerType: 'done' } });
+                            }}
+                            className="h-14 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#06110d] text-xs font-bold flex flex-col items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+                          >
+                            <Check className="w-4 h-4 stroke-[3]" />
+                            <span>Done</span>
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={mySkipsLeft <= 0 || recording}
+                          onClick={handleSkip}
+                          className="w-full h-10 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                        >
+                          <SkipForward className="w-3.5 h-3.5" />
+                          <span>Skip (-25 pts · {mySkipsLeft} বাকি)</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="mt-5 text-center text-xs text-zinc-400">
+                    {selectedPlayer.username} {state.selectedChoice === 'truth' ? 'উত্তর লিখছেন...' : 'Dare সম্পন্ন করছেন...'}
                   </p>
                 )}
               </div>
+            )}
 
-              {canResolve ? (
-                <div className="mt-5 sm:mt-6 grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
-                  <button
-                    type="button"
-                    onClick={() => handleResolve('completed')}
-                    className="col-span-2 sm:col-span-1 h-12 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#07120e] font-bold text-sm flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Check className="w-4 h-4" />
-                    <span>Complete</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleResolve('skipped')}
-                    className="h-12 rounded-xl mv-btn-secondary font-semibold text-sm flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <SkipForward className="w-4 h-4 text-zinc-400" />
-                    <span>Skip</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleResolve('passed')}
-                    className="h-12 rounded-xl mv-btn-secondary font-semibold text-sm text-zinc-300 cursor-pointer"
-                  >
-                    Pass
-                  </button>
+            {/* VOTING: Show submission + Pass / Fail */}
+            {state.phase === 'voting' && selectedPlayer && state.currentSubmission && (
+              <div className="w-full max-w-xl animate-pop-in space-y-4">
+                <div className="text-center">
+                  <p className="text-xs font-mono text-[#f4b942] uppercase">ভোট দিন · পাস নাকি ফেল?</p>
+                  <p className="text-sm text-zinc-300 mt-1">{state.currentPrompt?.text}</p>
                 </div>
-              ) : (
-                <p className="mt-6 text-center text-xs text-zinc-400">
-                  Waiting for {selectedPlayer.username} to complete, skip, or pass...
-                </p>
-              )}
-            </div>
-          )}
 
-          {/* TURN RESULT */}
-          {state.phase === 'turn_result' && selectedPlayer && (
-            <div className="relative z-10 text-center animate-pop-in">
-              <div
-                className={`w-16 h-16 mx-auto rounded-2xl flex items-center justify-center mb-4 border ${
-                  state.lastOutcome === 'completed'
-                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-400'
-                    : 'bg-white/[0.05] border-white/10 text-zinc-400'
-                }`}
-              >
-                {state.lastOutcome === 'completed' ? (
-                  <Check className="w-8 h-8" />
+                {/* Submitted Proof */}
+                <div className="rounded-2xl bg-[#0b0d13] border border-white/[0.1] p-5 text-center space-y-3">
+                  <p className="text-xs text-zinc-400 font-semibold">{selectedPlayer.username}-এর জমা:</p>
+                  {state.currentSubmission.type === 'text' && (
+                    <p className="text-base sm:text-lg font-medium text-white leading-relaxed">
+                      “{state.currentSubmission.text}”
+                    </p>
+                  )}
+                  {state.currentSubmission.type === 'photo' && state.currentSubmission.mediaUrl && (
+                    <img
+                      src={state.currentSubmission.mediaUrl}
+                      alt="Dare proof"
+                      className="max-h-64 mx-auto rounded-xl border border-white/[0.08] object-contain"
+                    />
+                  )}
+                  {state.currentSubmission.type === 'voice' && state.currentSubmission.mediaUrl && (
+                    <audio
+                      controls
+                      src={state.currentSubmission.mediaUrl}
+                      className="w-full max-w-sm mx-auto"
+                    />
+                  )}
+                  {state.currentSubmission.type === 'done' && (
+                    <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 font-bold text-sm">
+                      <Check className="w-4 h-4" />
+                      <span>Dare সম্পন্ন (Done)!</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Live Vote Percentage Preview */}
+                {totalVoteCount > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-mono">
+                      <span className="text-emerald-400 font-semibold">পাস {livePassPct}%</span>
+                      <span className="text-[#f4b942] font-semibold">
+                        +{Math.round(maxRoundPts * (livePassPct / 100))} pts
+                      </span>
+                      <span className="text-rose-400 font-semibold">ফেল {100 - livePassPct}%</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-rose-500/35 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-400 transition-all duration-300"
+                        style={{ width: `${livePassPct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Pass / Fail Vote Controls */}
+                {!isMyTurn ? (
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => handleVote('pass')}
+                      className={`h-14 rounded-xl font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition-all border ${
+                        myVote === 'pass'
+                          ? 'bg-emerald-500 text-[#06110d] border-emerald-400'
+                          : 'bg-emerald-500/12 border-emerald-400/35 text-emerald-300 hover:bg-emerald-500/22'
+                      }`}
+                    >
+                      <ThumbsUp className="w-4 h-4" />
+                      <span>পাস ({passCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleVote('fail')}
+                      className={`h-14 rounded-xl font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition-all border ${
+                        myVote === 'fail'
+                          ? 'bg-rose-500 text-white border-rose-400'
+                          : 'bg-rose-500/12 border-rose-400/35 text-rose-300 hover:bg-rose-500/22'
+                      }`}
+                    >
+                      <ThumbsDown className="w-4 h-4" />
+                      <span>ফেল ({failCount})</span>
+                    </button>
+                  </div>
                 ) : (
-                  <SkipForward className="w-7 h-7" />
+                  <div className="text-center text-xs font-mono text-zinc-400">
+                    অন্যরা ভোট দিচ্ছে... পাস: <span className="text-emerald-400 font-bold">{passCount}</span> · ফেল:{' '}
+                    <span className="text-rose-400 font-bold">{failCount}</span>
+                  </div>
                 )}
               </div>
-              <h3 className="font-display text-3xl font-bold text-white capitalize">
-                {state.lastOutcome === 'completed'
-                  ? 'Challenge Complete'
-                  : state.lastOutcome === 'skipped'
-                    ? 'Skipped'
-                    : 'Passed'}
-              </h3>
-              <p className="mt-2 text-sm text-zinc-400">
-                {selectedPlayer.username}{' '}
-                <span className="font-mono text-[#f4b942] font-semibold">
-                  {state.lastPoints > 0 ? `+${state.lastPoints} pts` : '+0 pts'}
-                </span>
-              </p>
-            </div>
-          )}
+            )}
 
-          {/* FINAL RESULTS */}
-          {state.phase === 'finished' && (
-            <div className="relative z-10 w-full max-w-md text-center animate-pop-in">
-              <div className="w-16 h-16 mx-auto rounded-2xl bg-[#f4b942]/18 border border-[#f4b942]/40 text-[#f4b942] flex items-center justify-center mb-4">
-                <Trophy className="w-8 h-8" />
+            {/* TURN RESULT */}
+            {state.phase === 'turn_result' && selectedPlayer && (
+              <div className="text-center animate-pop-in">
+                <div
+                  className={`w-16 h-16 mx-auto rounded-2xl flex items-center justify-center mb-4 border ${
+                    state.lastOutcome === 'passed'
+                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-400'
+                      : 'bg-rose-500/12 border-rose-400/30 text-rose-300'
+                  }`}
+                >
+                  {state.lastOutcome === 'passed' ? (
+                    <ThumbsUp className="w-8 h-8" />
+                  ) : state.lastOutcome === 'failed' ? (
+                    <ThumbsDown className="w-8 h-8" />
+                  ) : (
+                    <SkipForward className="w-7 h-7" />
+                  )}
+                </div>
+                <h3 className="font-display text-3xl font-bold text-white">
+                  {state.lastOutcome === 'passed'
+                    ? 'পাস!'
+                    : state.lastOutcome === 'failed'
+                      ? 'ফেল!'
+                      : state.lastOutcome === 'timeout'
+                        ? 'সময় শেষ!'
+                        : 'Skip!'}
+                </h3>
+                <p className="mt-2 text-sm text-zinc-300">
+                  {selectedPlayer.username}{' '}
+                  <span
+                    className={`font-mono font-bold ${
+                      state.lastPoints < 0 ? 'text-rose-400' : state.lastPoints > 0 ? 'text-emerald-400' : 'text-zinc-400'
+                    }`}
+                  >
+                    {state.lastPoints > 0 ? `+${state.lastPoints}` : state.lastPoints} pts
+                  </span>
+                </p>
+                {state.lastVoteSummary && (state.lastVoteSummary.pass > 0 || state.lastVoteSummary.fail > 0) && (
+                  <p className="mt-1 text-xs font-mono text-zinc-500">
+                    পাস {state.lastVoteSummary.passPct}% ({state.lastVoteSummary.pass} পাস · {state.lastVoteSummary.fail} ফেল)
+                  </p>
+                )}
               </div>
-              <h2 className="font-display text-3xl sm:text-4xl font-bold text-white">
-                {state.isDraw ? 'Tie Game!' : `${rankedPlayers[0]?.username} Wins!`}
-              </h2>
-              <p className="mt-2 text-sm text-[#f4b942] font-semibold">
-                +{lastMatchMeta?.xpEarned ?? state.xpEarned[user.id] ?? 0} XP earned
-              </p>
+            )}
 
-              <div className="mt-6 rounded-2xl bg-[#0b0d13]/80 border border-white/[0.07] divide-y divide-white/[0.06] text-left">
-                {rankedPlayers.map((p, idx) => {
-                  const st = state.playerStats[p.id];
-                  return (
-                    <div key={p.id} className="px-4 py-3 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span className="font-mono text-xs font-bold text-zinc-500 w-5">
-                          #{idx + 1}
-                        </span>
-                        <Avatar avatarId={p.avatarId} username={p.username} size="xs" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">{p.username}</p>
-                          <p className="text-[11px] font-mono text-zinc-400">
-                            {st?.truths ?? 0}T · {st?.dares ?? 0}D · {st?.skipped ?? 0} skip
-                          </p>
+            {/* FINAL RESULTS */}
+            {state.phase === 'finished' && (
+              <div className="w-full max-w-md text-center animate-pop-in">
+                <div className="w-16 h-16 mx-auto rounded-2xl bg-[#f4b942]/18 border border-[#f4b942]/40 text-[#f4b942] flex items-center justify-center mb-4">
+                  <Trophy className="w-8 h-8" />
+                </div>
+                <h2 className="font-display text-3xl font-bold text-white">
+                  {state.isDraw ? 'ড্র!' : `${rankedPlayers[0]?.username} জিতেছেন!`}
+                </h2>
+                <p className="mt-1.5 text-sm text-[#f4b942] font-semibold">
+                  +{lastMatchMeta?.xpEarned ?? state.xpEarned[user.id] ?? 0} XP
+                </p>
+
+                <div className="mt-5 rounded-2xl bg-[#0b0d13]/80 border border-white/[0.07] divide-y divide-white/[0.06] text-left">
+                  {rankedPlayers.map((p, idx) => {
+                    const st = state.playerStats[p.id];
+                    return (
+                      <div key={p.id} className="px-4 py-3 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="font-mono text-xs font-bold text-zinc-500 w-5">
+                            #{idx + 1}
+                          </span>
+                          <Avatar avatarId={p.avatarId} username={p.username} size="xs" />
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">{p.username}</p>
+                            <p className="text-[11px] font-mono text-zinc-400">
+                              {st?.truths ?? 0}T · {st?.dares ?? 0}D · {st?.skipped ?? 0} skip
+                            </p>
+                          </div>
                         </div>
+                        <span className="font-mono text-sm font-bold text-white tabular-nums">
+                          {st?.score ?? 0} pts
+                        </span>
                       </div>
-                      <span className="font-mono text-sm font-bold text-white tabular-nums">
-                        {st?.score ?? 0} pts
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
 
-              <div className="mt-7 flex gap-3">
-                <button
-                  type="button"
-                  onClick={voteRematch}
-                  className="flex-1 h-12 rounded-xl mv-btn-primary text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>Rematch</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={leaveRoom}
-                  className="flex-1 h-12 rounded-xl mv-btn-secondary text-sm font-medium cursor-pointer"
-                >
-                  Exit
-                </button>
+                <div className="mt-6 flex gap-3">
+                  <button
+                    type="button"
+                    onClick={voteRematch}
+                    className="flex-1 h-12 rounded-xl mv-btn-primary text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Rematch</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={leaveRoom}
+                    className="flex-1 h-12 rounded-xl mv-btn-secondary text-sm font-medium cursor-pointer"
+                  >
+                    Exit
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
-          {/* Reactions Bar */}
+          {/* Emoji Reactions */}
           {state.phase !== 'finished' && (
-            <div className="relative z-10 mt-6 sm:mt-8 pt-4 border-t border-white/[0.06] w-full flex flex-wrap items-center justify-center gap-2">
+            <div className="relative z-10 mt-5 pt-3.5 border-t border-white/[0.06] flex flex-wrap items-center justify-center gap-2">
               {TOD_REACTIONS.map((emoji) => (
                 <button
                   key={emoji}
                   type="button"
                   onClick={() => handleReaction(emoji)}
-                  className="w-11 h-11 sm:w-10 sm:h-10 rounded-xl bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.07] text-lg transition-transform active:scale-90 cursor-pointer flex items-center justify-center"
+                  className="w-10 h-10 rounded-xl bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.07] text-lg transition-transform active:scale-90 cursor-pointer flex items-center justify-center"
                 >
                   {emoji}
                 </button>
@@ -603,24 +997,23 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
           )}
         </div>
 
-        {/* Right: Live Players List & Recent Log */}
+        {/* Right: Players + Live Chat */}
         <aside className="space-y-4">
+          {/* Players */}
           <div className="rounded-3xl mv-panel overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-white/[0.06] flex items-center justify-between">
+            <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between">
               <h3 className="text-xs font-semibold text-zinc-200">Players</h3>
-              <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
-                {players.length} / 8
-              </span>
+              <span className="text-[11px] font-mono text-zinc-500">{players.length}/8</span>
             </div>
-            <div className="divide-y divide-white/[0.05]">
+            <div className="divide-y divide-white/[0.05] max-h-56 overflow-y-auto">
               {rankedPlayers.map((p, idx) => {
                 const st = state.playerStats[p.id];
                 const isSelected = p.id === state.selectedPlayerId && state.phase !== 'idle';
-                const isHostRow = p.id === activeRoom.hostId;
+                const isHostRow = p.id === effectiveHostId;
                 return (
                   <div
                     key={p.id}
-                    className={`px-4 py-3 flex items-center justify-between gap-2.5 transition-colors ${
+                    className={`px-4 py-2.5 flex items-center justify-between gap-2 ${
                       isSelected ? 'bg-rose-500/[0.1]' : ''
                     }`}
                   >
@@ -628,26 +1021,21 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
                       <Avatar
                         avatarId={p.avatarId}
                         username={p.username}
-                        size="sm"
+                        size="xs"
                         status={p.connected ? 'online' : 'offline'}
                         showStatusDot
-                        className={isSelected ? 'ring-2 ring-rose-400' : ''}
                       />
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-white truncate flex items-center gap-1">
-                          {idx === 0 && (st?.score ?? 0) > 0 && (
-                            <Crown className="w-3.5 h-3.5 text-[#f4b942] shrink-0" />
+                        <p className="text-xs font-semibold text-white truncate flex items-center gap-1">
+                          {(isHostRow || (idx === 0 && (st?.score ?? 0) > 0)) && (
+                            <Crown className={`w-3 h-3 shrink-0 ${isHostRow ? 'text-[#f4b942]' : 'text-emerald-400'}`} />
                           )}
                           <span className="truncate">{p.username}</span>
                         </p>
-                        <p className="text-[11px] font-mono text-zinc-400">
-                          {isSelected
-                            ? 'Active turn'
-                            : isHostRow
-                              ? 'Host'
-                              : p.isBot
-                                ? 'Bot'
-                                : `${(st?.truths ?? 0) + (st?.dares ?? 0)} done`}
+                        <p className="text-[10.5px] font-mono text-zinc-400">
+                          {!p.connected
+                            ? 'Reconnecting...'
+                            : `Skip: ${st?.skipsLeft ?? state.maxSkipsPerPlayer}`}
                         </p>
                       </div>
                     </div>
@@ -660,39 +1048,63 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
             </div>
           </div>
 
-          {state.history.length > 0 && (
-            <div className="rounded-3xl mv-panel-subtle p-4">
-              <h3 className="text-xs font-semibold text-zinc-300 mb-3">Recent Turns</h3>
-              <div className="space-y-2.5 max-h-52 overflow-y-auto pr-1">
-                {state.history.slice(0, 6).map((item) => (
-                  <div key={item.turn} className="text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-zinc-200 truncate">
-                        {item.playerName}
-                      </span>
-                      <span
-                        className={`font-mono shrink-0 ${
-                          item.outcome === 'completed' ? 'text-emerald-400' : 'text-zinc-500'
-                        }`}
-                      >
-                        {item.choice === 'dare' ? 'Dare' : 'Truth'} · {item.outcome}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
+          {/* Live Room Chat (Truth answers & banter) */}
+          <div className="rounded-3xl mv-panel flex flex-col h-[270px] overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/[0.06] flex items-center gap-2">
+              <MessageCircle className="w-3.5 h-3.5 text-[#f4b942]" />
+              <h3 className="text-xs font-semibold text-zinc-200">Live Chat</h3>
             </div>
-          )}
+            <div className="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2 text-xs">
+              {state.chatMessages.map((m) => (
+                <div
+                  key={m.id}
+                  className={
+                    m.kind === 'system'
+                      ? 'text-[11px] text-zinc-500 text-center italic'
+                      : m.kind === 'truth_answer'
+                        ? 'p-2 rounded-xl bg-indigo-500/12 border border-indigo-400/25'
+                        : ''
+                  }
+                >
+                  {m.kind === 'system' ? (
+                    <span>{m.text}</span>
+                  ) : (
+                    <>
+                      <span className="font-semibold text-[#f4b942]">{m.username}: </span>
+                      <span className="text-zinc-200 break-words">{m.text}</span>
+                    </>
+                  )}
+                </div>
+              ))}
+              <div ref={chatEndRef} />
+            </div>
+            <form onSubmit={handleChatSend} className="p-2.5 border-t border-white/[0.06] flex gap-2">
+              <input
+                type="text"
+                maxLength={220}
+                value={chatText}
+                onChange={(e) => setChatText(e.target.value)}
+                placeholder="চ্যাটে লিখুন..."
+                className="flex-1 min-w-0 h-9 px-3 rounded-xl bg-[#0b0d13] border border-white/[0.09] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#f4b942]"
+              />
+              <button
+                type="submit"
+                aria-label="Send message"
+                className="w-9 h-9 rounded-xl mv-btn-primary flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+              </button>
+            </form>
+          </div>
         </aside>
       </div>
 
-      {/* Add Custom Question Modal (Bottom Sheet on mobile) */}
+      {/* Add Custom Question Modal */}
       {showAddPrompt && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl mv-panel p-5 sm:p-6 pb-safe animate-pop-in">
-            <div className="w-10 h-1 rounded-full bg-white/15 mx-auto mb-3 sm:hidden" />
-            <div className="flex items-center justify-between mb-5">
-              <h3 className="font-display text-xl font-bold text-white">Add Custom Question</h3>
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-display text-xl font-bold text-white">Add Custom Prompt</h3>
               <button
                 type="button"
                 onClick={() => setShowAddPrompt(false)}
@@ -701,7 +1113,6 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
                 <X className="w-4 h-4" />
               </button>
             </div>
-
             <form onSubmit={handleAddPrompt} className="space-y-4">
               <div className="grid grid-cols-2 p-1 rounded-xl bg-[#0b0d13] border border-white/[0.08]">
                 {(['truth', 'dare'] as const).map((t) => (
@@ -709,62 +1120,44 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
                     key={t}
                     type="button"
                     onClick={() => setNewType(t)}
-                    className={`h-9 rounded-lg text-xs font-semibold capitalize transition-all cursor-pointer ${
+                    className={`h-9 rounded-lg text-xs font-semibold capitalize cursor-pointer ${
                       newType === t
                         ? t === 'dare'
                           ? 'bg-rose-500 text-white'
                           : 'bg-[#6366f1] text-white'
-                        : 'text-zinc-400 hover:text-white'
+                        : 'text-zinc-400'
                     }`}
                   >
                     {t}
                   </button>
                 ))}
               </div>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-400 mb-1.5">Category</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {TOD_CATEGORIES.filter((c) => c.id !== 'all').map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => setNewCat(c.id as Exclude<TodCategory, 'all'>)}
-                      className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                        newCat === c.id
-                          ? 'bg-[#f4b942] text-[#090a0e] font-semibold'
-                          : 'bg-[#0b0d13] border border-white/[0.08] text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {c.label}
-                    </button>
-                  ))}
-                </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {TOD_CATEGORIES.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setNewCat(c.id as TodCategory)}
+                    className={`h-9 rounded-lg text-xs font-semibold cursor-pointer ${
+                      newCat === c.id
+                        ? 'bg-[#f4b942] text-[#090a0e]'
+                        : 'bg-[#0b0d13] border border-white/[0.08] text-zinc-400'
+                    }`}
+                  >
+                    {c.label}
+                  </button>
+                ))}
               </div>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                  {newType === 'truth' ? 'Truth question' : 'Dare challenge'}
-                </label>
-                <textarea
-                  rows={3}
-                  maxLength={180}
-                  required
-                  value={newText}
-                  onChange={(e) => setNewText(e.target.value)}
-                  placeholder={
-                    newType === 'truth'
-                      ? 'Write a fun, respectful Truth question...'
-                      : 'Write a safe, creative Dare challenge...'
-                  }
-                  className="w-full p-3.5 rounded-xl bg-[#0b0d13] border border-white/[0.1] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#f4b942] resize-none"
-                />
-              </div>
-
-              <button
-                type="submit"
-                className="w-full h-11 rounded-xl mv-btn-primary text-sm font-bold cursor-pointer"
-              >
+              <textarea
+                rows={3}
+                maxLength={180}
+                required
+                value={newText}
+                onChange={(e) => setNewText(e.target.value)}
+                placeholder="প্রশ্ন বা Dare লিখুন..."
+                className="w-full p-3.5 rounded-xl bg-[#0b0d13] border border-white/[0.1] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#f4b942] resize-none"
+              />
+              <button type="submit" className="w-full h-11 rounded-xl mv-btn-primary text-sm font-bold cursor-pointer">
                 Add to Room Deck
               </button>
             </form>
