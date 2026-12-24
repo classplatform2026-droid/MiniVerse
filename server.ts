@@ -3,7 +3,6 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import { ACHIEVEMENTS, GAME_REGISTRY } from './src/shared/games.ts';
 import { MultiplayerHub } from './server/multiplayer.ts';
 import { closeMongo } from './server/mongo.ts';
@@ -349,6 +348,7 @@ async function start() {
 
   // --- Vite middleware (dev) or static bundle (prod) ---
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
