@@ -1,9 +1,9 @@
 // server.ts
+import "dotenv/config";
 import http from "node:http";
 import path3 from "node:path";
 import fs3 from "node:fs";
 import express from "express";
-import { createServer as createViteServer } from "vite";
 
 // src/shared/games.ts
 var GAME_REGISTRY = [
@@ -184,9 +184,245 @@ function pickRandomQuestions(count) {
 import crypto from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
+
+// server/mongo.ts
+import { MongoClient } from "mongodb";
+var client = null;
+var database = null;
+var activeDbName = "";
+function sanitizeUri(raw) {
+  return typeof raw === "string" ? raw.trim() : "";
+}
+function resolveDbName() {
+  const fromEnv = process.env.MONGODB_DB_NAME?.trim();
+  return fromEnv && fromEnv.length > 0 ? fromEnv : "miniverse";
+}
+function isMongoConnected() {
+  return database !== null;
+}
+async function connectMongo() {
+  const uri = sanitizeUri(process.env.MONGODB_URI);
+  if (!uri) {
+    return null;
+  }
+  if (database) {
+    return database;
+  }
+  try {
+    const dbName = resolveDbName();
+    const nextClient = new MongoClient(uri, {
+      maxPoolSize: 10,
+      serverSelectionTimeoutMS: 8e3
+    });
+    await nextClient.connect();
+    const nextDb = nextClient.db(dbName);
+    await nextDb.command({ ping: 1 });
+    await Promise.all([
+      nextDb.collection("users").createIndex({ email: 1 }, { sparse: true }),
+      nextDb.collection("users").createIndex({ usernameLower: 1 }),
+      nextDb.collection("users").createIndex({ playerId: 1 }),
+      nextDb.collection("users").createIndex({ deviceKey: 1 }, { sparse: true }),
+      nextDb.collection("matches").createIndex({ playedAt: -1 })
+    ]);
+    client = nextClient;
+    database = nextDb;
+    activeDbName = dbName;
+    console.log(`MiniVerse connected to MongoDB Atlas (db: ${dbName}).`);
+    return database;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`MongoDB Atlas connection failed (${message}). Falling back to local store.`);
+    client = null;
+    database = null;
+    activeDbName = "";
+    return null;
+  }
+}
+async function getOrCreateMongoSessionSecret(fallbackSecret) {
+  if (!database) return fallbackSecret;
+  try {
+    const col = database.collection("app_meta");
+    const existing = await col.findOne({ _id: "session_secret" });
+    if (existing?.value && existing.value.length >= 32) {
+      return existing.value;
+    }
+    await col.updateOne(
+      { _id: "session_secret" },
+      { $setOnInsert: { value: fallbackSecret, updatedAt: Date.now() } },
+      { upsert: true }
+    );
+    const confirmed = await col.findOne({ _id: "session_secret" });
+    return confirmed?.value && confirmed.value.length >= 32 ? confirmed.value : fallbackSecret;
+  } catch (err) {
+    console.error("Could not sync session secret with MongoDB Atlas:", err);
+    return fallbackSecret;
+  }
+}
+function friendshipKey(a, b) {
+  return a < b ? `${a}__${b}` : `${b}__${a}`;
+}
+function stripMongoId(doc) {
+  const copy = { ...doc };
+  delete copy._id;
+  return copy;
+}
+async function loadSnapshotFromMongo() {
+  if (!database) return null;
+  try {
+    const [userDocs, reqDocs, friendDocs, matchDocs] = await Promise.all([
+      database.collection("users").find({}).toArray(),
+      database.collection("friend_requests").find({}).toArray(),
+      database.collection("friendships").find({}).toArray(),
+      database.collection("matches").find({}).sort({ playedAt: -1 }).limit(500).toArray()
+    ]);
+    const users = {};
+    for (const doc of userDocs) {
+      const clean = stripMongoId(doc);
+      if (clean.id) users[clean.id] = clean;
+    }
+    return {
+      users,
+      friendRequests: reqDocs.map((d) => stripMongoId(d)),
+      friendships: friendDocs.map((d) => stripMongoId(d)),
+      matches: matchDocs.map((d) => stripMongoId(d))
+    };
+  } catch (err) {
+    console.error("Failed to load snapshot from MongoDB Atlas:", err);
+    return null;
+  }
+}
+var syncInFlight = null;
+var pendingSnapshot = null;
+async function writeSnapshotNow(snapshot) {
+  if (!database) return;
+  const usersCol = database.collection("users");
+  const reqCol = database.collection("friend_requests");
+  const friendCol = database.collection("friendships");
+  const matchCol = database.collection("matches");
+  const userEntries = Object.values(snapshot.users);
+  if (userEntries.length > 0) {
+    await usersCol.bulkWrite(
+      userEntries.map((u) => ({
+        replaceOne: {
+          filter: { _id: u.id },
+          replacement: { ...u, _id: u.id },
+          upsert: true
+        }
+      })),
+      { ordered: false }
+    );
+  }
+  const userIds = userEntries.map((u) => u.id);
+  await usersCol.deleteMany(userIds.length > 0 ? { _id: { $nin: userIds } } : {});
+  if (snapshot.friendRequests.length > 0) {
+    await reqCol.bulkWrite(
+      snapshot.friendRequests.map((r) => ({
+        replaceOne: {
+          filter: { _id: r.id },
+          replacement: { ...r, _id: r.id },
+          upsert: true
+        }
+      })),
+      { ordered: false }
+    );
+  }
+  const reqIds = snapshot.friendRequests.map((r) => r.id);
+  await reqCol.deleteMany(reqIds.length > 0 ? { _id: { $nin: reqIds } } : {});
+  if (snapshot.friendships.length > 0) {
+    await friendCol.bulkWrite(
+      snapshot.friendships.map((f) => {
+        const key = friendshipKey(f.userA, f.userB);
+        return {
+          replaceOne: {
+            filter: { _id: key },
+            replacement: { ...f, _id: key },
+            upsert: true
+          }
+        };
+      }),
+      { ordered: false }
+    );
+  }
+  const fKeys = snapshot.friendships.map((f) => friendshipKey(f.userA, f.userB));
+  await friendCol.deleteMany(fKeys.length > 0 ? { _id: { $nin: fKeys } } : {});
+  const recentMatches = snapshot.matches.slice(0, 500);
+  if (recentMatches.length > 0) {
+    await matchCol.bulkWrite(
+      recentMatches.map((m) => ({
+        replaceOne: {
+          filter: { _id: m.id },
+          replacement: { ...m, _id: m.id },
+          upsert: true
+        }
+      })),
+      { ordered: false }
+    );
+  }
+}
+function queueMongoSync(snapshot) {
+  if (!database) return;
+  pendingSnapshot = {
+    users: Object.fromEntries(
+      Object.entries(snapshot.users).map(([id, u]) => [id, { ...u, achievements: [...u.achievements] }])
+    ),
+    friendRequests: snapshot.friendRequests.map((r) => ({ ...r })),
+    friendships: snapshot.friendships.map((f) => ({ ...f })),
+    matches: snapshot.matches.map((m) => ({ ...m }))
+  };
+  if (syncInFlight) return;
+  syncInFlight = (async () => {
+    try {
+      while (pendingSnapshot) {
+        const next = pendingSnapshot;
+        pendingSnapshot = null;
+        await writeSnapshotNow(next);
+      }
+    } catch (err) {
+      console.error("MongoDB Atlas sync failed:", err);
+    } finally {
+      syncInFlight = null;
+    }
+  })();
+}
+async function flushMongoSync() {
+  if (syncInFlight) {
+    await syncInFlight;
+  }
+}
+async function closeMongo() {
+  await flushMongoSync();
+  if (client) {
+    await client.close();
+    client = null;
+    database = null;
+    activeDbName = "";
+  }
+}
+
+// server/store.ts
 var DATA_DIR = path2.resolve(process.cwd(), "data");
 var DB_PATH = path2.join(DATA_DIR, "miniverse-db.json");
-var TOKEN_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+var SECRET_PATH = path2.join(DATA_DIR, ".session-secret");
+function loadOrCreateSessionSecret() {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  try {
+    if (!fs2.existsSync(DATA_DIR)) {
+      fs2.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (fs2.existsSync(SECRET_PATH)) {
+      const existing = fs2.readFileSync(SECRET_PATH, "utf8").trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString("hex");
+    fs2.writeFileSync(SECRET_PATH, generated, { mode: 384 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString("hex");
+  }
+}
+var TOKEN_SECRET = loadOrCreateSessionSecret();
 var DEFAULT_AVATARS = ["owl", "phoenix", "wolf", "hex", "crown", "prism", "dragon", "panther", "fox"];
 var BOT_USER_ID = "__miniverse_practice_ai__";
 function utcDateKey(ts = Date.now()) {
@@ -269,6 +505,9 @@ function saveDbSync() {
   const tmpPath = `${DB_PATH}.tmp`;
   fs2.writeFileSync(tmpPath, JSON.stringify(db, null, 2), "utf8");
   fs2.renameSync(tmpPath, DB_PATH);
+  if (isMongoConnected()) {
+    queueMongoSync(db);
+  }
 }
 var saveTimer = null;
 function scheduleSave() {
@@ -283,6 +522,33 @@ function scheduleSave() {
   }, 150);
 }
 loadDb();
+async function initStore() {
+  const mongoDb = await connectMongo();
+  if (!mongoDb) {
+    return { storage: "local" };
+  }
+  if (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.trim().length < 16) {
+    TOKEN_SECRET = await getOrCreateMongoSessionSecret(TOKEN_SECRET);
+  }
+  const remote = await loadSnapshotFromMongo();
+  if (!remote) {
+    return { storage: "local" };
+  }
+  const remoteCount = Object.keys(remote.users).length + remote.friendRequests.length + remote.friendships.length + remote.matches.length;
+  const localCount = Object.keys(db.users).length + db.friendRequests.length + db.friendships.length + db.matches.length;
+  if (remoteCount > 0) {
+    db = {
+      users: remote.users,
+      friendRequests: remote.friendRequests,
+      friendships: remote.friendships,
+      matches: remote.matches
+    };
+  } else if (localCount > 0) {
+    queueMongoSync(db);
+    await flushMongoSync();
+  }
+  return { storage: "mongodb" };
+}
 function generatePlayerId() {
   const existing = new Set(Object.values(db.users).map((u) => u.playerId));
   for (let i = 0; i < 100; i += 1) {
@@ -832,9 +1098,9 @@ function getLeaderboard(presenceFn, sortBy = "xp") {
 
 // server/games/quizBattle.ts
 var TOTAL_QUESTIONS = 7;
-var START_COUNTDOWN_MS = 2200;
+var START_COUNTDOWN_MS = 800;
 var QUESTION_DURATION_MS = 12e3;
-var REVEAL_DURATION_MS = 2400;
+var REVEAL_DURATION_MS = 1800;
 function createQuizBattleSession(ctx) {
   const questions = pickRandomQuestions(TOTAL_QUESTIONS);
   const [pA, pB] = ctx.players;
@@ -1025,9 +1291,9 @@ function createQuizBattleSession(ctx) {
 
 // server/games/rps.ts
 var VALID_CHOICES = ["rock", "paper", "scissors"];
-var START_COUNTDOWN_MS2 = 2e3;
+var START_COUNTDOWN_MS2 = 800;
 var ROUND_CHOOSE_MS = 12e3;
-var REVEAL_DURATION_MS2 = 2600;
+var REVEAL_DURATION_MS2 = 1800;
 function beats(a, b) {
   return a === "rock" && b === "scissors" || a === "paper" && b === "rock" || a === "scissors" && b === "paper";
 }
@@ -1217,107 +1483,339 @@ import crypto2 from "node:crypto";
 
 // server/truthOrDarePrompts.ts
 var TOD_PROMPT_BANK = [
-  // FUNNY - Truth
-  { id: "t_fun_1", type: "truth", category: "funny", text: "What is the funniest misunderstanding you have ever been part of?" },
-  { id: "t_fun_2", type: "truth", category: "funny", text: "If you could only eat one weird food combination for a week, what would it be?" },
-  { id: "t_fun_3", type: "truth", category: "funny", text: "What is the most embarrassing autocorrect text you accidentally sent?" },
-  { id: "t_fun_4", type: "truth", category: "funny", text: "Which cartoon or movie character do you secretly relate to the most?" },
-  { id: "t_fun_5", type: "truth", category: "funny", text: "What is a silly habit you still have when nobody is watching?" },
-  { id: "t_fun_6", type: "truth", category: "funny", text: "What is the worst haircut or outfit phase you ever went through?" },
-  // FUNNY - Dare
-  { id: "d_fun_1", type: "dare", category: "funny", text: "Speak in a dramatic movie trailer voice until your next turn." },
-  { id: "d_fun_2", type: "dare", category: "funny", text: "Send a funny one-word reply using only emojis in chat for this round." },
-  { id: "d_fun_3", type: "dare", category: "funny", text: "Invent a brand-new catchy slogan for a boring household item like a spoon." },
-  { id: "d_fun_4", type: "dare", category: "funny", text: "Imitate a famous cartoon laugh or animal sound right now." },
-  { id: "d_fun_5", type: "dare", category: "funny", text: "Give an Oscar acceptance speech thanking your phone charger." },
-  { id: "d_fun_6", type: "dare", category: "funny", text: "Tell the group your best (or worst) dad joke with total confidence." },
-  // FRIENDSHIP - Truth
-  { id: "t_fri_1", type: "truth", category: "friendship", text: "What quality do you appreciate most in a close friend?" },
-  { id: "t_fri_2", type: "truth", category: "friendship", text: "Who in this group would you pick first to survive a deserted island?" },
-  { id: "t_fri_3", type: "truth", category: "friendship", text: "What is one unforgettable memory you have with a friend?" },
-  { id: "t_fri_4", type: "truth", category: "friendship", text: "Who is most likely to arrive 30 minutes late and still bring snacks?" },
-  { id: "t_fri_5", type: "truth", category: "friendship", text: "What is the nicest unexpected thing a friend has ever done for you?" },
-  { id: "t_fri_6", type: "truth", category: "friendship", text: "If your friend group started a band, what would the band name be?" },
-  // FRIENDSHIP - Dare
-  { id: "d_fri_1", type: "dare", category: "friendship", text: "Give a genuine compliment to the player sitting above you in the list." },
-  { id: "d_fri_2", type: "dare", category: "friendship", text: "Give every player in the room a cool superhero nickname." },
-  { id: "d_fri_3", type: "dare", category: "friendship", text: "Send a quick appreciative message to a friend outside this game." },
-  { id: "d_fri_4", type: "dare", category: "friendship", text: "Describe your dream group trip destination and convince everyone to join." },
-  { id: "d_fri_5", type: "dare", category: "friendship", text: "Say one thing you admire about the player who spun the wheel before you." },
-  { id: "d_fri_6", type: "dare", category: "friendship", text: "Pick two players and cast them in a buddy-comedy movie plot." },
-  // CHALLENGE - Truth
-  { id: "t_cha_1", type: "truth", category: "challenge", text: "What is a skill you have always wanted to master but never started?" },
-  { id: "t_cha_2", type: "truth", category: "challenge", text: "What is the hardest goal you pushed yourself to finish recently?" },
-  { id: "t_cha_3", type: "truth", category: "challenge", text: "What is a popular opinion you strongly disagree with?" },
-  { id: "t_cha_4", type: "truth", category: "challenge", text: "If you had to give up your phone or music for a full week, which stays?" },
-  { id: "t_cha_5", type: "truth", category: "challenge", text: "What is the biggest risk you took that paid off?" },
-  { id: "t_cha_6", type: "truth", category: "challenge", text: "What is one rule you think every school or workplace should add?" },
-  // CHALLENGE - Dare
-  { id: "d_cha_1", type: "dare", category: "challenge", text: "Do 12 quick jumping jacks or desk stretches before clicking Complete." },
-  { id: "d_cha_2", type: "dare", category: "challenge", text: "Name 5 countries that start with the letter S in under 10 seconds." },
-  { id: "d_cha_3", type: "dare", category: "challenge", text: "Recite the alphabet backwards from Z to M without checking." },
-  { id: "d_cha_4", type: "dare", category: "challenge", text: "Balance a book or pillow on your head for 15 seconds straight." },
-  { id: "d_cha_5", type: "dare", category: "challenge", text: "Say a tongue twister three times fast without tripping over a word." },
-  { id: "d_cha_6", type: "dare", category: "challenge", text: "Spell your full username backwards out loud." },
-  // PERSONAL - Truth
-  { id: "t_per_1", type: "truth", category: "personal", text: "What song instantly boosts your mood no matter what kind of day you had?" },
-  { id: "t_per_2", type: "truth", category: "personal", text: "What is a small daily moment that makes you genuinely happy?" },
-  { id: "t_per_3", type: "truth", category: "personal", text: "What is one lesson you learned the hard way that changed you?" },
-  { id: "t_per_4", type: "truth", category: "personal", text: "What country or city is at the very top of your travel bucket list?" },
-  { id: "t_per_5", type: "truth", category: "personal", text: "What is a dream you hope to achieve within the next three years?" },
-  { id: "t_per_6", type: "truth", category: "personal", text: "Who is someone in your life who inspires you the most?" },
-  // PERSONAL - Dare
-  { id: "d_per_1", type: "dare", category: "personal", text: "Share the most recent photo description or song you saved on your phone." },
-  { id: "d_per_2", type: "dare", category: "personal", text: "Name three things you are genuinely grateful for right now." },
-  { id: "d_per_3", type: "dare", category: "personal", text: "Share a piece of advice you would give your younger self." },
-  { id: "d_per_4", type: "dare", category: "personal", text: "Describe your ideal calm weekend morning in three sentences." },
-  { id: "d_per_5", type: "dare", category: "personal", text: "Reveal a hidden talent or hobby most people here do not know about." },
-  { id: "d_per_6", type: "dare", category: "personal", text: "Pick a movie that changed how you think and pitch it in one line." },
-  // EXTREME (Safe, bold & appropriate) - Truth
-  { id: "t_ext_1", type: "truth", category: "extreme", text: "What is the boldest thing you have ever volunteered to do in front of a crowd?" },
-  { id: "t_ext_2", type: "truth", category: "extreme", text: "If you had to live without social media for 90 days, what would break you first?" },
-  { id: "t_ext_3", type: "truth", category: "extreme", text: "What is the wildest harmless prank you ever witnessed or pulled off?" },
-  { id: "t_ext_4", type: "truth", category: "extreme", text: "What is a hot take about gaming or movies that always starts a debate?" },
-  { id: "t_ext_5", type: "truth", category: "extreme", text: "Would you sky-dive tomorrow for free if a friend jumped right after you?" },
-  { id: "t_ext_6", type: "truth", category: "extreme", text: "What is the longest streak you ever stayed awake for, and why?" },
-  // EXTREME (Safe, bold & appropriate) - Dare
-  { id: "d_ext_1", type: "dare", category: "extreme", text: "Hold a confident plank or wall-sit for 30 seconds right now." },
-  { id: "d_ext_2", type: "dare", category: "extreme", text: "Freestyle a 4-line hype rap about the player currently in 1st place." },
-  { id: "d_ext_3", type: "dare", category: "extreme", text: "Sing the chorus of your favorite song loudly with zero hesitation." },
-  { id: "d_ext_4", type: "dare", category: "extreme", text: "Let the group choose a bold avatar change for you until next match." },
-  { id: "d_ext_5", type: "dare", category: "extreme", text: "Talk like a sports commentator narrating every move in this game for 2 turns." },
-  { id: "d_ext_6", type: "dare", category: "extreme", text: "Do your best slow-motion action-hero entrance across the room." }
+  // ================= FRIENDS - Truth (44) =================
+  { id: "t_fri_1", type: "truth", category: "friends", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u0995\u09BE\u09B0 \u0989\u09AA\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09AD\u09B0\u09B8\u09BE \u0995\u09B0\u09CB \u098F\u09AC\u0982 \u0995\u09C7\u09A8?" },
+  { id: "t_fri_2", type: "truth", category: "friends", text: "\u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AE\u099C\u09BE\u09B0 \u09AC\u09BE \u09AA\u09BE\u0997\u09B2\u09BE\u099F\u09C7 \u09B8\u09CD\u09AE\u09C3\u09A4\u09BF \u0995\u09CB\u09A8\u099F\u09BE?" },
+  { id: "t_fri_3", type: "truth", category: "friends", text: "\u098F\u0987 \u09B0\u09C1\u09AE\u09C7 \u0995\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09A6\u09C7\u09B0\u09BF \u0995\u09B0\u09C7 \u0986\u09B8\u09C7 \u0995\u09BF\u09A8\u09CD\u09A4\u09C1 \u09A4\u09AC\u09C1\u0993 \u09B8\u09AC\u09BE\u09B0 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC?" },
+  { id: "t_fri_4", type: "truth", category: "friends", text: "\u0995\u09CB\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u0995\u09BE\u099B \u09A5\u09C7\u0995\u09C7 \u0995\u0996\u09A8\u09CB \u0995\u09CB\u09A8\u09CB \u09B8\u09BF\u0995\u09CD\u09B0\u09C7\u099F \u09B2\u09C1\u0995\u09BF\u09AF\u09BC\u09C7\u099B?" },
+  { id: "t_fri_5", type: "truth", category: "friends", text: "\u0986\u09AE\u09B0\u09BE \u09B8\u09AC\u09BE\u0987 \u09AE\u09BF\u09B2\u09C7 \u098F\u0995\u099F\u09BE \u09AC\u09CD\u09AF\u09AC\u09B8\u09BE\u09AF\u09BC \u09A8\u09BE\u09AE\u09B2\u09C7 \u0995\u09C7 \u09B8\u09BF\u0987\u0993 \u09B9\u09AC\u09C7 \u0986\u09B0 \u0995\u09C7 \u09B8\u09AC \u0997\u09C1\u09AC\u09B2\u09C7\u099F \u0995\u09B0\u09AC\u09C7?" },
+  { id: "t_fri_6", type: "truth", category: "friends", text: "\u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u0995\u09CB\u09A8 \u0995\u09A5\u09BE\u099F\u09BE \u09AE\u09A8\u09C7 \u09B9\u09B2\u09C7 \u098F\u0996\u09A8\u09CB \u09B9\u09BE\u09B8\u09BF \u09AA\u09BE\u09AF\u09BC?" },
+  { id: "t_fri_7", type: "truth", category: "friends", text: "\u09AF\u09A6\u09BF \u09B9\u09A0\u09BE\u09CE \u098F\u0995\u099F\u09BE \u09A6\u09CD\u09AC\u09C0\u09AA\u09C7 \u0986\u099F\u0995\u09C7 \u09AA\u09A1\u09BC\u09CB, \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA \u09A5\u09C7\u0995\u09C7 \u0995\u09BE\u0995\u09C7 \u09B8\u09BE\u09A5\u09C7 \u09A8\u09C7\u09AC\u09C7?" },
+  { id: "t_fri_8", type: "truth", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B2\u099C\u09CD\u099C\u09BE\u09B0 \u09AE\u09C7\u09B8\u09C7\u099C \u09AC\u09BE \u09AD\u09C1\u09B2 \u0995\u09B2 \u0995\u09CB\u09A8\u099F\u09BE \u099B\u09BF\u09B2?" },
+  { id: "t_fri_9", type: "truth", category: "friends", text: "\u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u09AE\u09A7\u09CD\u09AF\u09C7 \u0995\u09BE\u09B0 \u09B8\u09CD\u099F\u09BE\u0987\u09B2 \u09AC\u09BE \u09B8\u09CD\u09AC\u09AD\u09BE\u09AC \u09A4\u09CB\u09AE\u09BE\u09B0 \u09A6\u09BE\u09B0\u09C1\u09A3 \u09B2\u09BE\u0997\u09C7?" },
+  { id: "t_fri_10", type: "truth", category: "friends", text: "\u09B0\u09C7\u09B8\u09CD\u099F\u09C1\u09B0\u09C7\u09A8\u09CD\u099F\u09C7 \u09AC\u09BF\u09B2 \u09A6\u09C7\u0993\u09AF\u09BC\u09BE\u09B0 \u09B8\u09AE\u09AF\u09BC \u09A4\u09C1\u09AE\u09BF \u09B8\u09A4\u09CD\u09AF\u09BF\u0987 \u0995\u09C0 \u09AD\u09BE\u09AC\u09CB?" },
+  { id: "t_fri_11", type: "truth", category: "friends", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u09AA\u09CD\u09B0\u09A5\u09AE \u09A6\u09BF\u09A8 \u0995\u09BE\u0995\u09C7 \u09A6\u09C7\u0996\u09C7 \u0995\u09C0 \u09A7\u09BE\u09B0\u09A3\u09BE \u09B9\u09AF\u09BC\u09C7\u099B\u09BF\u09B2, \u0986\u09B0 \u098F\u0996\u09A8 \u09B8\u09C7\u099F\u09BE \u0995\u09A4\u099F\u09BE \u09AC\u09A6\u09B2\u09C7\u099B\u09C7?" },
+  { id: "t_fri_12", type: "truth", category: "friends", text: '\u0995\u0996\u09A8\u09CB \u0995\u09BF \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09AA\u09CD\u09B2\u09CD\u09AF\u09BE\u09A8 \u098F\u09A1\u09BC\u09BF\u09AF\u09BC\u09C7 "\u0998\u09C1\u09AE\u09BF\u09AF\u09BC\u09C7 \u09AA\u09A1\u09BC\u09C7\u099B\u09BF\u09B2\u09BE\u09AE" \u09AC\u09B2\u09C7 \u09AC\u09BE\u09B9\u09BE\u09A8\u09BE \u09A6\u09BF\u09AF\u09BC\u09C7\u099B?' },
+  { id: "t_fri_13", type: "truth", category: "friends", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u0995\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u0997\u09B8\u09BF\u09AA \u099C\u09BE\u09A8\u09C7 \u09AC\u09B2\u09C7 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09AE\u09A8\u09C7 \u09B9\u09AF\u09BC?" },
+  { id: "t_fri_14", type: "truth", category: "friends", text: "\u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u0998\u09C1\u09B0\u09A4\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09AC\u09BE\u099C\u09C7 \u0995\u09CB\u09A8 \u09B8\u09BF\u09A6\u09CD\u09A7\u09BE\u09A8\u09CD\u09A4 \u09A8\u09BF\u09AF\u09BC\u09C7\u099B\u09BF\u09B2\u09C7?" },
+  { id: "t_fri_15", type: "truth", category: "friends", text: "\u0995\u09CB\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09AB\u09CB\u09A8\u09C7\u09B0 \u0997\u09CD\u09AF\u09BE\u09B2\u09BE\u09B0\u09BF \u09A6\u09C7\u0996\u09A4\u09C7 \u09AA\u09BE\u09B0\u09B2\u09C7 \u09A4\u09C1\u09AE\u09BF \u09B8\u09AC\u09BE\u09B0 \u0986\u0997\u09C7 \u09A6\u09C7\u0996\u09A4\u09C7?" },
+  { id: "t_fri_16", type: "truth", category: "friends", text: '\u0997\u09CD\u09B0\u09C1\u09AA \u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09AE\u09C7\u09B8\u09C7\u099C "Seen" \u0995\u09B0\u09C7 \u09B0\u09BF\u09AA\u09CD\u09B2\u09BE\u0987 \u09A8\u09BE \u09A6\u09C7\u0993\u09AF\u09BC\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09A1\u09BC \u0995\u09BE\u09B0\u09A3 \u0995\u09C0 \u09B9\u09AF\u09BC?' },
+  { id: "t_fri_17", type: "truth", category: "friends", text: "\u098F\u0987 \u09B0\u09C1\u09AE\u09C7 \u0995\u09BE\u09B0 \u09B0\u09BE\u09A8\u09CD\u09A8\u09BE \u09AC\u09BE \u099A\u09BE \u0996\u09BE\u0993\u09AF\u09BC\u09BE\u09B0 \u0987\u099A\u09CD\u099B\u09BE \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF?" },
+  { id: "t_fri_18", type: "truth", category: "friends", text: "\u09A4\u09C1\u09AE\u09BF \u0995\u0996\u09A8\u09CB \u0995\u09BE\u09B0\u09CB \u0993\u09AA\u09B0 \u0995\u09CD\u09B0\u09BE\u09B6 \u0996\u09C7\u09AF\u09BC\u09C7\u099B \u09AF\u09BE \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u0995\u09C7\u0989 \u099C\u09BE\u09A8\u09C7 \u09A8\u09BE?" },
+  { id: "t_fri_19", type: "truth", category: "friends", text: "\u0986\u09AE\u09BE\u09A6\u09C7\u09B0 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u0995\u09BE\u09B0 \u0993\u09AA\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u09B8\u09BF\u09A8\u09C7\u09AE\u09BE \u09AC\u09BE\u09A8\u09BE\u09A8\u09CB \u09AF\u09BE\u09AF\u09BC?" },
+  { id: "t_fri_20", type: "truth", category: "friends", text: "\u0995\u09CB\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09B8\u09BE\u09A5\u09C7 \u0995\u0996\u09A8\u09CB\u0987 \u098F\u0995\u09B8\u09BE\u09A5\u09C7 \u09B0\u09CB\u09A1 \u099F\u09CD\u09B0\u09BF\u09AA\u09C7 \u0997\u09C7\u09B2\u09C7 \u09B6\u09BE\u09A8\u09CD\u09A4\u09BF \u09A5\u09BE\u0995\u09AC\u09C7 \u09A8\u09BE?" },
+  { id: "t_fri_21", type: "truth", category: "friends", text: "\u09B0\u09BE\u09A4 \u09E9\u099F\u09BE\u09AF\u09BC \u09AC\u09BF\u09AA\u09A6\u09C7 \u09AA\u09A1\u09BC\u09B2\u09C7 \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u0995\u09BE\u0995\u09C7 \u09B8\u09AC\u09BE\u09B0 \u0986\u0997\u09C7 \u0995\u09B2 \u09A6\u09C7\u09AC\u09C7?" },
+  { id: "t_fri_22", type: "truth", category: "friends", text: "\u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u09A6\u09C7\u0993\u09AF\u09BC\u09BE \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u09AC\u09BE \u09B9\u09BE\u09B8\u09CD\u09AF\u0995\u09B0 \u0989\u09AA\u09B9\u09BE\u09B0 \u0995\u09CB\u09A8\u099F\u09BE \u099B\u09BF\u09B2?" },
+  { id: "t_fri_23", type: "truth", category: "friends", text: "\u0995\u09CB\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09AE\u09A4\u09CB \u09A7\u09C8\u09B0\u09CD\u09AF \u09AC\u09BE \u0986\u09A4\u09CD\u09AE\u09AC\u09BF\u09B6\u09CD\u09AC\u09BE\u09B8 \u09A4\u09C1\u09AE\u09BF \u09A8\u09BF\u099C\u09C7 \u09AA\u09C7\u09A4\u09C7 \u099A\u09BE\u0993?" },
+  { id: "t_fri_24", type: "truth", category: "friends", text: "\u0995\u0996\u09A8\u09CB \u0995\u09BF \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09B9\u09AF\u09BC\u09C7 \u09AE\u09BF\u09A5\u09CD\u09AF\u09BE \u09AC\u09B2\u09C7 \u09A4\u09BE\u0995\u09C7 \u09AC\u09BE\u0981\u099A\u09BF\u09AF\u09BC\u09C7\u099B? \u0998\u099F\u09A8\u09BE\u099F\u09BE \u09AC\u09B2\u09CB!" },
+  { id: "t_fri_25", type: "truth", category: "friends", text: "\u09AF\u09A6\u09BF \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u098F\u0995\u099C\u09A8\u0995\u09C7 \u098F\u0995\u09A6\u09BF\u09A8\u09C7\u09B0 \u099C\u09A8\u09CD\u09AF \u099C\u09C0\u09AC\u09A8 \u0985\u09A6\u09B2\u09AC\u09A6\u09B2 \u0995\u09B0\u09A4\u09C7 \u09AC\u09B2\u09BE \u09B9\u09AF\u09BC, \u0995\u09BE\u0995\u09C7 \u09AC\u09C7\u099B\u09C7 \u09A8\u09C7\u09AC\u09C7?" },
+  { id: "t_fri_26", type: "truth", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AE\u09A4\u09C7 \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AD\u09BE\u09B2\u09CB \u0989\u09AA\u09A6\u09C7\u09B6 \u0995\u09C7 \u09A6\u09C7\u09AF\u09BC?" },
+  { id: "t_fri_27", type: "truth", category: "friends", text: "\u0995\u09CB\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AE\u099C\u09BE\u09B0 \u09A1\u09BE\u0995\u09A8\u09BE\u09AE (nickname) \u09AE\u09A8\u09C7 \u0986\u099B\u09C7?" },
+  { id: "t_fri_28", type: "truth", category: "friends", text: "\u0995\u0996\u09A8\u09CB \u0995\u09BF \u09AD\u09C1\u09B2 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u0985\u09A8\u09CD\u09AF \u0995\u09BE\u09B0\u09CB \u09AC\u09CD\u09AF\u09BE\u09AA\u09BE\u09B0\u09C7 \u09AE\u09C7\u09B8\u09C7\u099C \u09AA\u09BE\u09A0\u09BF\u09AF\u09BC\u09C7 \u09AB\u09C7\u09B2\u09C7\u099B?" },
+  { id: "t_fri_29", type: "truth", category: "friends", text: "\u0986\u09AE\u09BE\u09A6\u09C7\u09B0 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u0995\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0986\u0997\u09C7 \u09AC\u09BF\u09AF\u09BC\u09C7 \u0995\u09B0\u09AC\u09C7 \u09AC\u09B2\u09C7 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09AC\u09BE\u099C\u09BF?" },
+  { id: "t_fri_30", type: "truth", category: "friends", text: "\u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u099B\u09AC\u09BF \u09A4\u09CB\u09B2\u09BE\u09B0 \u09B8\u09AE\u09AF\u09BC \u09A4\u09CB\u09AE\u09BE\u09B0 \u0997\u09CB\u09AA\u09A8 \u0995\u09CC\u09B6\u09B2 \u0995\u09C0?" },
+  { id: "t_fri_31", type: "truth", category: "friends", text: "\u0995\u09C7 \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u099F\u09BE\u0995\u09BE \u0996\u09B0\u099A \u0995\u09B0\u09C7 \u0986\u09B0 \u0995\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B9\u09BF\u09B8\u09BE\u09AC\u09BF?" },
+  { id: "t_fri_32", type: "truth", category: "friends", text: "\u0995\u0996\u09A8\u09CB \u0995\u09BF \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09AA\u099B\u09A8\u09CD\u09A6\u09C7\u09B0 \u0996\u09BE\u09AC\u09BE\u09B0 \u09B2\u09C1\u0995\u09BF\u09AF\u09BC\u09C7 \u09B6\u09C7\u09B7 \u0995\u09B0\u09C7 \u09AB\u09C7\u09B2\u09C7\u099B?" },
+  { id: "t_fri_33", type: "truth", category: "friends", text: "\u0995\u09CB\u09A8 \u09B8\u09CD\u09AE\u09C3\u09A4\u09BF\u099F\u09BE \u09AE\u09A8\u09C7 \u09B9\u09B2\u09C7 \u09A4\u09C1\u09AE\u09BF \u0986\u099C\u0993 \u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u09AE\u09BF\u09B8 \u0995\u09B0\u09CB?" },
+  { id: "t_fri_34", type: "truth", category: "friends", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u0995\u09BE\u09B0 \u0997\u09BE\u09A8\u09C7\u09B0 \u0997\u09B2\u09BE \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0985\u09B8\u09BE\u09A7\u09BE\u09B0\u09A3 (\u09AC\u09BE \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u0982\u0995\u09B0)?" },
+  { id: "t_fri_35", type: "truth", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0\u09BE \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AE\u09CD\u09AA\u09B0\u09CD\u0995\u09C7 \u0995\u09CB\u09A8 \u09AD\u09C1\u09B2 \u09A7\u09BE\u09B0\u09A3\u09BE\u099F\u09BE \u09B0\u09BE\u0996\u09C7?" },
+  { id: "t_fri_36", type: "truth", category: "friends", text: "\u09B9\u09A0\u09BE\u09CE \u09E7 \u0995\u09CB\u099F\u09BF \u099F\u09BE\u0995\u09BE \u09AA\u09C7\u09B2\u09C7 \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u0995\u09C0 \u099F\u09CD\u09B0\u09BF\u099F \u09A6\u09C7\u09AC\u09C7?" },
+  { id: "t_fri_37", type: "truth", category: "friends", text: "\u0995\u09CB\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09B8\u09BE\u09A5\u09C7 \u099D\u0997\u09A1\u09BC\u09BE \u09B9\u09AF\u09BC\u09C7\u0993 \u09E8 \u0998\u09A3\u09CD\u099F\u09BE\u09AF\u09BC \u09B8\u09AC \u09AD\u09C1\u09B2\u09C7 \u0997\u09C7\u099B?" },
+  { id: "t_fri_38", type: "truth", category: "friends", text: "\u0997\u09CD\u09B0\u09C1\u09AA \u0986\u09A1\u09CD\u09A1\u09BE\u09AF\u09BC \u0995\u09CB\u09A8 \u099F\u09AA\u09BF\u0995 \u0989\u09A0\u09B2\u09C7\u0987 \u09A4\u09C1\u09AE\u09BF \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u098F\u0995\u09CD\u09B8\u09BE\u0987\u099F\u09C7\u09A1 \u09B9\u09AF\u09BC\u09C7 \u09AF\u09BE\u0993?" },
+  { id: "t_fri_39", type: "truth", category: "friends", text: "\u098F\u0987 \u09B0\u09C1\u09AE\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AD\u09BE\u09B2\u09CB \u09AB\u099F\u09CB\u0997\u09CD\u09B0\u09BE\u09AB\u09BE\u09B0 \u0995\u09C7?" },
+  { id: "t_fri_40", type: "truth", category: "friends", text: "\u09A4\u09C1\u09AE\u09BF \u0995\u0996\u09A8\u09CB \u0995\u09BF \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09AC\u09BE\u09B0\u09CD\u09A5\u09A1\u09C7 \u09AD\u09C1\u09B2\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u09AA\u09B0\u09C7 \u09A8\u09BE\u099F\u0995 \u0995\u09B0\u09C7\u099B?" },
+  { id: "t_fri_41", type: "truth", category: "friends", text: "\u0995\u09CB\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09AE\u09C7\u09B8\u09C7\u099C \u098F\u09B2\u09C7 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09AE\u09C1\u0996\u09C7 \u0985\u099F\u09CB\u09AE\u09C7\u099F\u09BF\u0995 \u09B9\u09BE\u09B8\u09BF \u099A\u09B2\u09C7 \u0986\u09B8\u09C7?" },
+  { id: "t_fri_42", type: "truth", category: "friends", text: "\u098F\u0995\u09B8\u09BE\u09A5\u09C7 \u0995\u09CB\u09A8\u09CB \u09B9\u09B0\u09B0 \u09AE\u09C1\u09AD\u09BF \u09A6\u09C7\u0996\u09B2\u09C7 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u0995\u09C7 \u09B8\u09AC\u09BE\u09B0 \u0986\u0997\u09C7 \u099A\u09BF\u09CE\u0995\u09BE\u09B0 \u0995\u09B0\u09AC\u09C7?" },
+  { id: "t_fri_43", type: "truth", category: "friends", text: "\u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09A6\u09C0\u09B0\u09CD\u0998 \u09AB\u09CB\u09A8\u09BE\u09B2\u09BE\u09AA \u0995\u09A4 \u0998\u09A3\u09CD\u099F\u09BE\u09B0 \u099B\u09BF\u09B2?" },
+  { id: "t_fri_44", type: "truth", category: "friends", text: '\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u0995\u09BE\u09B0 \u0995\u09BE\u099B\u09C7 \u09A4\u09C1\u09AE\u09BF \u098F\u0996\u09A8\u09CB \u0995\u09CB\u09A8\u09CB \u099B\u09CB\u099F\u09CD\u099F "\u09B8\u09B0\u09BF" \u09AC\u09BE "\u09A5\u09CD\u09AF\u09BE\u0982\u0995 \u0987\u0989" \u09AC\u09B2\u09CB\u09A8\u09BF?' },
+  // ================= FRIENDS - Dare (43) =================
+  { id: "d_fri_1", type: "dare", category: "friends", text: "\u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u098F\u0995\u099C\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u099C\u09A8\u09CD\u09AF \u09A6\u09BE\u09B0\u09C1\u09A3 \u098F\u0995\u099F\u09BE \u09AA\u09CD\u09B0\u09B6\u0982\u09B8\u09BE\u09AE\u09C2\u09B2\u0995 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AE\u09C7\u09B8\u09C7\u099C \u09AC\u09BE \u09B2\u09BE\u0987\u09A8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_2", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09BE\u09B6\u09C7 \u09AC\u09BE \u09B8\u09BE\u09AE\u09A8\u09C7\u09B0 \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u09AE\u099C\u09BE\u09B0 \u099C\u09BF\u09A8\u09BF\u09B8\u09C7\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fri_3", type: "dare", category: "friends", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u09B8\u09AC\u09BE\u09B0 \u099C\u09A8\u09CD\u09AF \u0986\u09B2\u09BE\u09A6\u09BE \u098F\u0995\u099F\u09BE \u09B8\u09C1\u09AA\u09BE\u09B0\u09B9\u09BF\u09B0\u09CB \u09A8\u09BF\u0995\u09A8\u09C7\u09AE \u09A6\u09BF\u09AF\u09BC\u09C7 \u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09B2\u09C7\u0996\u09CB \u09AC\u09BE \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_4", type: "dare", category: "friends", text: "\u09A8\u09BF\u099C\u09C7\u09B0 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u0997\u09BE\u09A8\u09C7\u09B0 \u09E8 \u09B2\u09BE\u0987\u09A8 \u0997\u09C7\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_5", type: "dare", category: "friends", text: "\u098F\u0995\u099F\u09BE \u09AE\u099C\u09BE\u09B0 \u09AA\u09CB\u099C\u09C7 \u09B9\u09BE\u09A4 \u09AC\u09BE \u09A5\u09BE\u09AE\u09CD\u09AC\u09B8-\u0986\u09AA\u09C7\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_6", type: "dare", category: "friends", text: "\u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F\u09C7 \u09AC\u09B2\u09CB \u2014 \u0995\u09C7\u09A8 \u09A4\u09C1\u09AE\u09BF \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B8\u09C7\u09B0\u09BE \u09AA\u09CD\u09B2\u09C7\u09AF\u09BC\u09BE\u09B0!" },
+  { id: "d_fri_7", type: "dare", category: "friends", text: "\u098F\u0995\u099F\u09BE \u09AE\u099C\u09BE\u09B0 \u099C\u09BF\u09AD-\u099C\u09A1\u09BC\u09BE\u09A8\u09CB (tongue twister) \u0995\u09A5\u09BE \u09A6\u09CD\u09B0\u09C1\u09A4 \u09E9 \u09AC\u09BE\u09B0 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_8", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u099A\u09BE/\u0995\u09AB\u09BF/\u09AA\u09BE\u09A8\u09BF\u09B0 \u0997\u09CD\u09B2\u09BE\u09B8 \u09AC\u09BE \u09AE\u0997\u09C7\u09B0 \u098F\u0995\u099F\u09BE \u09B8\u09CD\u099F\u09BE\u0987\u09B2\u09BF\u09B6 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_9", type: "dare", category: "friends", text: "\u098F\u0996\u09A8 \u09AF\u09C7 \u09AC\u09A8\u09CD\u09A7\u09C1 \u09B8\u09AC\u09BE\u09B0 \u0989\u09AA\u09B0\u09C7 \u09B8\u09CD\u0995\u09CB\u09B0 \u0995\u09B0\u09C7\u099B\u09C7, \u09A4\u09BE\u09B0 \u09A8\u09BE\u09AE\u09C7 \u098F\u0995\u099F\u09BF \u09AE\u099C\u09BE\u09B0 \u099F\u09BF\u09AD\u09BF \u09A8\u09BF\u0989\u099C \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_10", type: "dare", category: "friends", text: "\u09A6\u09C1\u0987 \u09B9\u09BE\u09A4 \u09A4\u09C1\u09B2\u09C7 \u09E7\u09E6 \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1 \u09B8\u09CD\u099F\u09CD\u09AF\u09BE\u099A\u09C1 \u09B9\u09AF\u09BC\u09C7 \u09A5\u09BE\u0995\u09CB, \u09A4\u09BE\u09B0\u09AA\u09B0 Done \u099A\u09BE\u09AA\u09CB \u09AC\u09BE \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_11", type: "dare", category: "friends", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u098F\u0995\u099C\u09A8\u09C7\u09B0 \u0995\u09A5\u09BE \u09AC\u09B2\u09BE\u09B0 \u09B8\u09CD\u099F\u09BE\u0987\u09B2 \u09A8\u0995\u09B2 \u0995\u09B0\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_12", type: "dare", category: "friends", text: "\u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09B6\u09C1\u09A7\u09C1 \u0987\u09AE\u09CB\u099C\u09BF \u09AC\u09CD\u09AF\u09AC\u09B9\u09BE\u09B0 \u0995\u09B0\u09C7 \u09A8\u09BF\u099C\u09C7\u09B0 \u0986\u099C\u0995\u09C7\u09B0 \u09AA\u09C1\u09B0\u09CB \u09A6\u09BF\u09A8\u099F\u09BE \u09AC\u09B0\u09CD\u09A3\u09A8\u09BE \u0995\u09B0\u09CB!" },
+  { id: "d_fri_13", type: "dare", category: "friends", text: '\u0986\u0997\u09BE\u09AE\u09C0 \u09E7 \u09AE\u09BF\u09A8\u09BF\u099F \u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09AA\u09CD\u09B0\u09A4\u09BF\u099F\u09BE \u0995\u09A5\u09BE\u09B0 \u09B6\u09C7\u09B7\u09C7 "\u09AC\u09B8" \u09AC\u09BE "\u09B8\u09CD\u09AF\u09BE\u09B0" \u09AF\u09CB\u0997 \u0995\u09B0\u09C7 \u0995\u09A5\u09BE \u09AC\u09B2\u09CB!' },
+  { id: "d_fri_14", type: "dare", category: "friends", text: "\u09AC\u09A8\u09CD\u09A7\u09C1\u09A6\u09C7\u09B0 \u09A8\u09BF\u09AF\u09BC\u09C7 \u09E8 \u09B2\u09BE\u0987\u09A8\u09C7\u09B0 \u098F\u0995\u099F\u09BE \u09A4\u09BE\u09CE\u0995\u09CD\u09B7\u09A3\u09BF\u0995 \u0995\u09AC\u09BF\u09A4\u09BE \u09AC\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_15", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09A1\u09C7\u09B8\u09CD\u0995 \u09AC\u09BE \u099F\u09C7\u09AC\u09BF\u09B2\u09C7\u09B0 \u098F\u0996\u09A8\u0995\u09BE\u09B0 \u0986\u09B8\u09B2 \u0985\u09AC\u09B8\u09CD\u09A5\u09BE\u09B0 \u098F\u0995\u099F\u09BE \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993 (\u09B8\u09BE\u099C\u09BE\u09A8\u09CB \u09AF\u09BE\u09AC\u09C7 \u09A8\u09BE!)\u0964" },
+  { id: "d_fri_16", type: "dare", category: "friends", text: "\u098F\u0995\u099F\u09BF \u0995\u09CD\u09B0\u09BF\u0995\u09C7\u099F \u0995\u09AE\u09C7\u09A8\u09CD\u099F\u09C7\u099F\u09B0\u09C7\u09B0 \u09AE\u09A4\u09CB \u0995\u09B0\u09C7 \u0986\u09AE\u09BE\u09A6\u09C7\u09B0 \u098F\u0987 \u0997\u09C7\u09AE\u09C7\u09B0 \u09A7\u09BE\u09B0\u09BE\u09AD\u09BE\u09B7\u09CD\u09AF \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fri_17", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AB\u09CB\u09A8\u09C7 \u098F\u0996\u09A8 \u0995\u09A4 \u09AA\u09BE\u09B0\u09CD\u09B8\u09C7\u09A8\u09CD\u099F \u099A\u09BE\u09B0\u09CD\u099C \u0986\u099B\u09C7 \u09A4\u09BE \u09A8\u09BE\u099F\u0995\u09C0\u09AF\u09BC \u0997\u09B2\u09BE\u09AF\u09BC \u09AD\u09AF\u09BC\u09C7\u09B8\u09C7 \u099C\u09BE\u09A8\u09BE\u0993\u0964" },
+  { id: "d_fri_18", type: "dare", category: "friends", text: '\u09AC\u09BE\u09AE \u09B9\u09BE\u09A4 \u09A6\u09BF\u09AF\u09BC\u09C7 \u0995\u09BE\u0997\u099C\u09C7 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u09B8\u09AC\u09BE\u09B0 \u09A8\u09BE\u09AE \u09AC\u09BE "Hello Friends" \u09B2\u09BF\u0996\u09C7 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993!' },
+  { id: "d_fri_19", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u098F\u0995 \u09AC\u09A8\u09CD\u09A7\u09C1\u0995\u09C7 \u098F\u0996\u09A8\u0987 \u098F\u0995\u099F\u09BE \u099B\u09CB\u099F\u09CD\u099F \u09AE\u099C\u09BE\u09B0 \u09AA\u09CD\u09B0\u09B6\u0982\u09B8\u09BE\u09B0 \u099F\u09C7\u0995\u09CD\u09B8\u099F \u09AA\u09BE\u09A0\u09BF\u09AF\u09BC\u09C7 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fri_20", type: "dare", category: "friends", text: "\u0995\u09CB\u09A8\u09CB \u098F\u0995\u099F\u09BF \u09AC\u09BF\u0996\u09CD\u09AF\u09BE\u09A4 \u09B8\u09BF\u09A8\u09C7\u09AE\u09BE\u09B0 \u09A1\u09BE\u09AF\u09BC\u09B2\u0997 \u098F\u0995\u09A6\u09AE \u09B9\u09BF\u09B0\u09CB/\u09B9\u09BF\u09B0\u09CB\u0987\u09A8 \u09B8\u09CD\u099F\u09BE\u0987\u09B2\u09C7 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_21", type: "dare", category: "friends", text: "\u098F\u0995\u099F\u09BE \u09B9\u09BE\u09A4\u09C7\u09B0 \u0986\u0999\u09C1\u09B2 \u09A6\u09BF\u09AF\u09BC\u09C7 \u09B9\u09BE\u09B0\u09CD\u099F \u09AC\u09BE \u09AA\u09BF\u09B8 \u09B8\u09BE\u0987\u09A8 \u09AC\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u09A6\u09BE\u09B0\u09C1\u09A3 \u098F\u0995\u099F\u09BE \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_22", type: "dare", category: "friends", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u099B\u09A8\u09CD\u09A6\u09C7\u09B0 \u09AE\u09BE\u09A8\u09C1\u09B7\u099F\u09BF\u09B0 \u09A8\u09BE\u09AE\u09C7 \u09E9\u099F\u09BE \u0997\u09C1\u09A3 \u09AC\u09B2\u09CB (\u09AD\u09AF\u09BC\u09C7\u09B8 \u09AC\u09BE \u099A\u09CD\u09AF\u09BE\u099F\u09C7)\u0964" },
+  { id: "d_fri_23", type: "dare", category: "friends", text: "\u09A8\u09BF\u099C\u09C7\u09B0 \u09A8\u09BE\u09AE \u09A8\u09BE \u09A8\u09BF\u09AF\u09BC\u09C7 \u09A8\u09BF\u099C\u09C7\u0995\u09C7 \u098F\u0995\u099C\u09A8 \u09B8\u09C7\u09B2\u09BF\u09AC\u09CD\u09B0\u09BF\u099F\u09BF \u09B9\u09BF\u09B8\u09C7\u09AC\u09C7 \u0987\u09A8\u09CD\u099F\u09BE\u09B0\u09AD\u09BF\u0989 \u09A6\u09BE\u0993 (\u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F\u09C7)\u0964" },
+  { id: "d_fri_24", type: "dare", category: "friends", text: "\u0986\u0997\u09BE\u09AE\u09C0 \u09B0\u09BE\u0989\u09A8\u09CD\u09A1 \u09B6\u09C7\u09B7 \u09B9\u0993\u09AF\u09BC\u09BE \u09AA\u09B0\u09CD\u09AF\u09A8\u09CD\u09A4 \u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09B6\u09C1\u09A7\u09C1 \u0987\u0982\u09B0\u09C7\u099C\u09BF \u0985\u09A5\u09AC\u09BE \u09B6\u09C1\u09A6\u09CD\u09A7 \u09AC\u09BE\u0982\u09B2\u09BE\u09AF\u09BC \u0995\u09A5\u09BE \u09AC\u09B2\u09CB\u0964" },
+  { id: "d_fri_25", type: "dare", category: "friends", text: "\u09B0\u09C1\u09AE\u09C7\u09B0 \u09AE\u09A7\u09CD\u09AF\u09C7 \u09A8\u09C0\u09B2 \u09AC\u09BE \u09B2\u09BE\u09B2 \u09B0\u0999\u09C7\u09B0 \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u099C\u09BF\u09A8\u09BF\u09B8 \u0996\u09C1\u0981\u099C\u09C7 \u09EB \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1\u09C7 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fri_26", type: "dare", category: "friends", text: "\u099A\u09CB\u0996 \u09AC\u09A8\u09CD\u09A7 \u0995\u09B0\u09C7 \u098F\u0995\u099F\u09BE \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u09B8\u09CD\u099F\u09BE\u09B0 \u09AC\u09BE \u09B8\u09CD\u09AE\u09BE\u0987\u09B2\u09BF \u098F\u0981\u0995\u09C7 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_27", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09BE\u09B6\u09C7 \u09A5\u09BE\u0995\u09BE \u0995\u09CB\u09A8\u09CB \u0995\u09B2\u09AE \u09AC\u09BE \u099A\u09BE\u09AE\u099A \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AE\u09BE\u0987\u0995\u09CD\u09B0\u09CB\u09AB\u09CB\u09A8 \u09B8\u09CD\u099F\u09BE\u0987\u09B2\u09C7 \u0997\u09BE\u09A8 \u0997\u09BE\u0993 (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)\u0964" },
+  { id: "d_fri_28", type: "dare", category: "friends", text: "\u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B6\u09C7\u09B7 \u09B8\u09CD\u0995\u09CB\u09B0\u09BE\u09B0\u0995\u09C7 \u0989\u09CE\u09B8\u09BE\u09B9 \u09A6\u09BF\u09AF\u09BC\u09C7 \u098F\u0995\u099F\u09BE \u09AE\u09CB\u099F\u09BF\u09AD\u09C7\u09B6\u09A8\u09BE\u09B2 \u09B8\u09CD\u09AA\u09BF\u099A \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fri_29", type: "dare", category: "friends", text: "\u098F\u0995 \u09AA\u09BE\u09AF\u09BC\u09C7 \u09A6\u09BE\u0981\u09A1\u09BC\u09BF\u09AF\u09BC\u09C7 \u09E7\u09E6 \u09AA\u09B0\u09CD\u09AF\u09A8\u09CD\u09A4 \u0997\u09C1\u09A8\u09CB (\u0985\u09A1\u09BF\u0993\u09B8\u09B9 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u09A4\u09C7 \u09AA\u09BE\u09B0\u09CB \u0985\u09A5\u09AC\u09BE Done \u099A\u09BE\u09AA\u09CB)\u0964" },
+  { id: "d_fri_30", type: "dare", category: "friends", text: "\u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09B8\u09AC\u09BE\u09B0 \u0989\u09A6\u09CD\u09A6\u09C7\u09B6\u09CD\u09AF\u09C7 \u098F\u0995\u099F\u09BF \u09AC\u09CD\u09B0\u09C7\u0995\u09BF\u0982 \u09A8\u09BF\u0989\u099C \u09B9\u09C7\u09A1\u09B2\u09BE\u0987\u09A8 \u09B2\u09C7\u0996\u09CB \u09AF\u09BE \u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u0995\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7!" },
+  { id: "d_fri_31", type: "dare", category: "friends", text: "\u098F\u0995\u099F\u09BE \u09B0\u09C7\u09A1\u09BF\u0993 \u099C\u0995\u09BF\u09B0 \u09AE\u09A4\u09CB \u0997\u09B2\u09BE\u09AF\u09BC \u09B8\u09AC\u09BE\u0987\u0995\u09C7 \u09B9\u09BE\u0987 \u099C\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u09AA\u09B0\u09C7\u09B0 \u09B0\u09BE\u0989\u09A8\u09CD\u09A1 \u0998\u09CB\u09B7\u09A3\u09BE \u0995\u09B0\u09CB (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)\u0964" },
+  { id: "d_fri_32", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u099C\u09C1\u09A4\u09BE \u09AC\u09BE \u09B8\u09CD\u09AF\u09BE\u09A8\u09CD\u09A1\u09C7\u09B2\u09C7\u09B0 \u098F\u0995\u099F\u09BE \u0995\u09CD\u09B2\u09CB\u099C-\u0986\u09AA \u09AB\u09CD\u09AF\u09BE\u09B6\u09A8 \u09AB\u099F\u09CB \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_33", type: "dare", category: "friends", text: "\u09A6\u09C1\u0987 \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1\u09C7 \u09AE\u09BE\u09A5\u09BE\u09AF\u09BC \u0986\u09B8\u09BE \u09E9\u099F\u09BE \u0996\u09BE\u09AC\u09BE\u09B0\u09C7\u09B0 \u09A8\u09BE\u09AE \u098F\u0995 \u09A8\u09BF\u0983\u09B6\u09CD\u09AC\u09BE\u09B8\u09C7 \u09EB \u09AC\u09BE\u09B0 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_34", type: "dare", category: "friends", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u0995\u09C7 \u0995\u09CB\u09A8 \u09AE\u09C1\u09AD\u09BF\u09B0 \u0995\u09CD\u09AF\u09BE\u09B0\u09C7\u0995\u09CD\u099F\u09BE\u09B0 \u09B9\u09AC\u09C7 \u09A4\u09BE \u09E9 \u099C\u09A8\u09C7\u09B0 \u099C\u09A8\u09CD\u09AF \u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09B2\u09C7\u0996\u09CB!" },
+  { id: "d_fri_35", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u0998\u09A1\u09BC\u09BF\u09B0 \u09AC\u09BE \u09AB\u09CB\u09A8\u09C7\u09B0 \u09B8\u09AE\u09AF\u09BC \u09A6\u09C7\u0996\u09BF\u09AF\u09BC\u09C7 \u09AC\u09B2\u09CB \u098F\u0996\u09A8 \u099A\u09BE \u0996\u09BE\u0993\u09AF\u09BC\u09BE\u09B0 \u09B8\u09AE\u09AF\u09BC \u09B9\u09AF\u09BC\u09C7\u099B\u09C7 \u0995\u09BF \u09A8\u09BE (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)\u0964" },
+  { id: "d_fri_36", type: "dare", category: "friends", text: "\u098F\u0995\u099F\u09BE \u0995\u09BE\u0997\u099C\u09C7\u09B0 \u09AA\u09CD\u09B2\u09C7\u09A8 \u09AC\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u09A4\u09BE\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fri_37", type: "dare", category: "friends", text: '\u0986\u0997\u09BE\u09AE\u09C0 \u09B0\u09BE\u0989\u09A8\u09CD\u09A1\u09C7 \u09B8\u09AC\u09BE\u0987\u0995\u09C7 "\u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u09A6\u09B0\u09CD\u09B6\u0995" \u09AC\u09B2\u09C7 \u09B8\u09AE\u09CD\u09AC\u09CB\u09A7\u09A8 \u0995\u09B0\u09AC\u09C7 \u2014 \u098F\u0996\u09A8 \u098F\u0995\u099F\u09BE \u09A1\u09C7\u09AE\u09CB \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fri_38", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B9\u09BE\u09A4\u09C7\u09B0 \u09AE\u09C1\u09A0\u09CB\u09AF\u09BC \u09A5\u09BE\u0995\u09BE \u09AC\u09BE \u09B8\u09BE\u09AE\u09A8\u09C7 \u09A5\u09BE\u0995\u09BE \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u099B\u09CB\u099F \u099C\u09BF\u09A8\u09BF\u09B8\u09C7\u09B0 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_39", type: "dare", category: "friends", text: "\u098F\u0995\u099F\u09BF \u09AA\u09C1\u09B0\u09CB\u09A8\u09CB \u09AC\u09BE\u0982\u09B2\u09BE \u0997\u09BE\u09A8\u09C7\u09B0 \u09B8\u09C1\u09B0\u09C7 \u09B9\u09C1\u0981-\u09B9\u09C1\u0981-\u09B9\u09C1\u0981 \u0995\u09B0\u09C7 \u09B9\u09BE\u09AE\u09BF\u0982 \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993, \u09AC\u09BE\u0995\u09BF\u09B0\u09BE \u0997\u09C7\u09B8 \u0995\u09B0\u09AC\u09C7!" },
+  { id: "d_fri_40", type: "dare", category: "friends", text: "\u09AA\u09BE\u0981\u099A \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1 \u09A7\u09B0\u09C7 \u0995\u09CB\u09A8\u09CB \u0995\u09A5\u09BE \u09A8\u09BE \u09AC\u09B2\u09C7 \u09B6\u09C1\u09A7\u09C1 \u09B9\u09BE\u09A4\u09A4\u09BE\u09B2\u09BF \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fri_41", type: "dare", category: "friends", text: "\u098F\u0996\u09A8\u0987 \u09E7\u09E6 \u09AC\u09BE\u09B0 \u09A1\u09BE\u09A8-\u09AC\u09BE\u09AE \u0998\u09BE\u09A1\u09BC \u09B8\u09CD\u099F\u09CD\u09B0\u09C7\u099A \u0995\u09B0\u09C7 \u09AB\u09C1\u09B0\u09AB\u09C1\u09B0\u09C7 \u09B9\u09AF\u09BC\u09C7 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fri_42", type: "dare", category: "friends", text: "\u0997\u09CD\u09B0\u09C1\u09AA\u09C7\u09B0 \u098F\u0995\u099C\u09A8 \u09AC\u09A8\u09CD\u09A7\u09C1\u09B0 \u09AA\u09CD\u09B0\u09B6\u0982\u09B8\u09BE \u0995\u09B0\u09A4\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u09E9\u099F\u09BE \u098F\u0995\u09A6\u09AE \u0987\u0989\u09A8\u09BF\u0995 \u09AC\u09BF\u09B6\u09C7\u09B7\u09A3 \u09AC\u09CD\u09AF\u09AC\u09B9\u09BE\u09B0 \u0995\u09B0\u09CB\u0964" },
+  { id: "d_fri_43", type: "dare", category: "friends", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u099B\u09BE\u09A6\u09C7\u09B0 \u09AB\u09CD\u09AF\u09BE\u09A8 \u09AC\u09BE \u09B2\u09BE\u0987\u099F\u09C7\u09B0 \u098F\u0995\u099F\u09BE \u0986\u09B0\u09CD\u099F\u09BF\u09B8\u09CD\u099F\u09BF\u0995 \u098F\u0999\u09CD\u0997\u09C7\u09B2 \u09A5\u09C7\u0995\u09C7 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  // ================= FAMILY - Truth (43) =================
+  { id: "t_fam_1", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u09AC\u09BE\u09B8\u09BE\u09AF\u09BC \u0995\u09B0\u09BE \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AE\u099C\u09BE\u09B0 \u09A6\u09C1\u09B7\u09CD\u099F\u09C1\u09AE\u09BF \u0995\u09C0 \u099B\u09BF\u09B2?" },
+  { id: "t_fam_2", type: "truth", category: "family", text: "\u09AC\u09BE\u09B8\u09BE\u09AF\u09BC \u0995\u09BE\u09B0 \u09B0\u09BE\u09A8\u09CD\u09A8\u09BE \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC?" },
+  { id: "t_fam_3", type: "truth", category: "family", text: "\u0995\u09CB\u09A8 \u0996\u09BE\u09AC\u09BE\u09B0\u09C7\u09B0 \u09A8\u09BE\u09AE \u09B6\u09C1\u09A8\u09B2\u09C7\u0987 \u09A4\u09C1\u09AE\u09BF \u09B8\u09AC \u0995\u09BE\u099C \u09AB\u09C7\u09B2\u09C7 \u09A6\u09CC\u09A1\u09BC\u09BE\u0993?" },
+  { id: "t_fam_4", type: "truth", category: "family", text: "\u09AA\u09B0\u09BF\u09AC\u09BE\u09B0\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u0995\u09BE\u099F\u09BE\u09A8\u09CB \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u098F\u0995\u099F\u09BE \u09A6\u09BF\u09A8 \u0995\u09CB\u09A8\u099F\u09BE?" },
+  { id: "t_fam_5", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u0995\u09CB\u09A8 \u0995\u09BE\u09B0\u09CD\u099F\u09C1\u09A8 \u09AC\u09BE \u099F\u09BF\u09AD\u09BF \u09B6\u09CB \u09A8\u09BE \u09A6\u09C7\u0996\u09B2\u09C7 \u09AD\u09BE\u09A4 \u0996\u09C7\u09A4\u09C7 \u09A8\u09BE?" },
+  { id: "t_fam_6", type: "truth", category: "family", text: "\u09AC\u09BE\u09B8\u09BE\u09B0 \u09AE\u09A7\u09CD\u09AF\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09AC\u0995\u09BE \u0996\u09C7\u09AF\u09BC\u09C7\u099B \u0995\u09CB\u09A8 \u0995\u09BE\u099C\u09C7\u09B0 \u099C\u09A8\u09CD\u09AF?" },
+  { id: "t_fam_7", type: "truth", category: "family", text: "\u09AA\u09B0\u09BF\u09AC\u09BE\u09B0\u09C7\u09B0 \u0995\u09CB\u09A8 \u09B8\u09A6\u09B8\u09CD\u09AF \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09B9\u09BE\u09B8\u09BE\u09A4\u09C7 \u09AA\u09BE\u09B0\u09C7?" },
+  { id: "t_fam_8", type: "truth", category: "family", text: "\u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u09AA\u09BE\u09B0\u09BF\u09AC\u09BE\u09B0\u09BF\u0995 \u0989\u09CE\u09B8\u09AC \u09AC\u09BE \u099B\u09C1\u099F\u09BF\u09B0 \u09A6\u09BF\u09A8 \u0995\u09CB\u09A8\u099F\u09BE?" },
+  { id: "t_fam_9", type: "truth", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u0995\u09CB\u09A8 \u098F\u0995\u099F\u09BE \u0997\u09CB\u09AA\u09A8 \u09AA\u09CD\u09B0\u09A4\u09BF\u09AD\u09BE \u0986\u099B\u09C7 \u09AF\u09C7\u099F\u09BE \u0985\u09A8\u09C7\u0995\u09C7\u0987 \u099C\u09BE\u09A8\u09C7 \u09A8\u09BE?" },
+  { id: "t_fam_10", type: "truth", category: "family", text: "\u0986\u0997\u09BE\u09AE\u09C0 \u09E7 \u09AC\u099B\u09B0\u09C7 \u0995\u09CB\u09A8 \u098F\u0995\u099F\u09BE \u09AD\u09BE\u09B2\u09CB \u0985\u09AD\u09CD\u09AF\u09BE\u09B8 \u09A4\u09C1\u09AE\u09BF \u0997\u09A1\u09BC\u09C7 \u09A4\u09C1\u09B2\u09A4\u09C7 \u099A\u09BE\u0993?" },
+  { id: "t_fam_11", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u0995\u09CB\u09A8 \u099C\u09BF\u09A8\u09BF\u09B8\u099F\u09BE\u0995\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09AD\u09AF\u09BC \u09AA\u09C7\u09A4\u09C7?" },
+  { id: "t_fam_12", type: "truth", category: "family", text: "\u09AA\u09B0\u09BF\u09AC\u09BE\u09B0\u09C7 \u0995\u09BE\u09B0 \u09B8\u09CD\u09AC\u09AD\u09BE\u09AC\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09CD\u09AC\u09AD\u09BE\u09AC \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09AE\u09BF\u09B2\u09C7 \u09AF\u09BE\u09AF\u09BC?" },
+  { id: "t_fam_13", type: "truth", category: "family", text: "\u09AC\u09BE\u09B8\u09BE\u09B0 \u0995\u09CB\u09A8 \u0995\u09BE\u099C\u099F\u09BE \u0995\u09B0\u09A4\u09C7 \u09A4\u09C1\u09AE\u09BF \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u0986\u09B2\u09B8\u09C7\u09AE\u09BF \u0995\u09B0\u09CB?" },
+  { id: "t_fam_14", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u09AC\u09A1\u09BC \u09B9\u09AF\u09BC\u09C7 \u0995\u09C0 \u09B9\u09A4\u09C7 \u099A\u09C7\u09AF\u09BC\u09C7\u099B\u09BF\u09B2\u09C7?" },
+  { id: "t_fam_15", type: "truth", category: "family", text: "\u09AA\u09B0\u09BF\u09AC\u09BE\u09B0\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u0995\u09CB\u09A5\u09BE\u0993 \u0998\u09C1\u09B0\u09A4\u09C7 \u09AF\u09BE\u0993\u09AF\u09BC\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u09B8\u09CD\u09AE\u09C3\u09A4\u09BF \u0995\u09CB\u09A8\u099F\u09BE?" },
+  { id: "t_fam_16", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u0995\u09CB\u09A8\u09CB \u0996\u09C7\u09B2\u09A8\u09BE \u09B9\u09BE\u09B0\u09BF\u09AF\u09BC\u09C7 \u09AC\u09BE \u09AD\u09C7\u0999\u09C7 \u0996\u09C1\u09AC \u0995\u09C7\u0981\u09A6\u09C7\u099B\u09BF\u09B2\u09C7?" },
+  { id: "t_fam_17", type: "truth", category: "family", text: "\u09AC\u09BE\u09B8\u09BE\u09AF\u09BC \u09AE\u09C7\u09B9\u09AE\u09BE\u09A8 \u098F\u09B2\u09C7 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09CD\u09B0\u09A5\u09AE \u0995\u09BE\u099C \u0995\u09C0 \u09B9\u09AF\u09BC?" },
+  { id: "t_fam_18", type: "truth", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u098B\u09A4\u09C1 \u0995\u09CB\u09A8\u099F\u09BE \u098F\u09AC\u0982 \u0995\u09C7\u09A8?" },
+  { id: "t_fam_19", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u09AA\u09B0\u09C0\u0995\u09CD\u09B7\u09BE\u09AF\u09BC \u09AD\u09BE\u09B2\u09CB \u09B0\u09C7\u099C\u09BE\u09B2\u09CD\u099F \u0995\u09B0\u09C7 \u0995\u09C0 \u0989\u09AA\u09B9\u09BE\u09B0 \u09AA\u09C7\u09AF\u09BC\u09C7\u099B\u09BF\u09B2\u09C7?" },
+  { id: "t_fam_20", type: "truth", category: "family", text: "\u09AC\u09BE\u09B8\u09BE\u09B0 \u09AB\u09CD\u09B0\u09BF\u099C \u0996\u09C1\u09B2\u09B2\u09C7 \u09A4\u09C1\u09AE\u09BF \u09B8\u09AC\u09BE\u09B0 \u0986\u0997\u09C7 \u0995\u09CB\u09A8 \u099C\u09BF\u09A8\u09BF\u09B8\u099F\u09BE \u0996\u09CB\u0981\u099C\u09CB?" },
+  { id: "t_fam_21", type: "truth", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u099C\u09C0\u09AC\u09A8\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u09B6\u09BF\u0995\u09CD\u09B7\u0995 \u09AC\u09BE \u09AE\u09C7\u09A8\u09CD\u099F\u09B0 \u0995\u09C7 \u099B\u09BF\u09B2\u09C7\u09A8?" },
+  { id: "t_fam_22", type: "truth", category: "family", text: "\u0995\u09CB\u09A8 \u098F\u0995\u099F\u09BE \u09B0\u09BE\u09A8\u09CD\u09A8\u09BE \u09A4\u09C1\u09AE\u09BF \u09A8\u09BF\u099C\u09C7\u09B0 \u09B9\u09BE\u09A4\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AD\u09BE\u09B2\u09CB \u09AC\u09BE\u09A8\u09BE\u09A4\u09C7 \u09AA\u09BE\u09B0\u09CB?" },
+  { id: "t_fam_23", type: "truth", category: "family", text: "\u09AC\u09C3\u09B7\u09CD\u099F\u09BF\u09B0 \u09A6\u09BF\u09A8\u09C7 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u0995\u09BE\u099C \u09AC\u09BE \u0996\u09BE\u09AC\u09BE\u09B0 \u0995\u09C0?" },
+  { id: "t_fam_24", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u099F\u09BF\u09AD\u09BF \u09A6\u09C7\u0996\u09BE\u09B0 \u09B8\u09AE\u09AF\u09BC \u09B0\u09BF\u09AE\u09CB\u099F \u09A8\u09BF\u09AF\u09BC\u09C7 \u0995\u09BE\u09B0 \u09B8\u09BE\u09A5\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u099D\u0997\u09A1\u09BC\u09BE \u09B9\u09A4\u09CB?" },
+  { id: "t_fam_25", type: "truth", category: "family", text: "\u0995\u09CB\u09A8 \u09A6\u09C7\u09B6\u09C7\u09B0 \u0996\u09BE\u09AC\u09BE\u09B0 \u09AC\u09BE \u09B8\u0982\u09B8\u09CD\u0995\u09C3\u09A4\u09BF \u0998\u09C1\u09B0\u09C7 \u09A6\u09C7\u0996\u09BE\u09B0 \u0996\u09C1\u09AC \u0987\u099A\u09CD\u099B\u09BE \u0986\u099B\u09C7?" },
+  { id: "t_fam_26", type: "truth", category: "family", text: "\u09AC\u09BE\u09B8\u09BE\u09B0 \u0995\u09CB\u09A8\u09CB \u09B8\u09A6\u09B8\u09CD\u09AF\u09C7\u09B0 \u09A6\u09C7\u0993\u09AF\u09BC\u09BE \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AE\u09C2\u09B2\u09CD\u09AF\u09AC\u09BE\u09A8 \u0989\u09AA\u09A6\u09C7\u09B6 \u0995\u09CB\u09A8\u099F\u09BE?" },
+  { id: "t_fam_27", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u09B8\u09CD\u0995\u09C1\u09B2\u09C7\u09B0 \u0995\u09CB\u09A8 \u09A6\u09BF\u09A8\u099F\u09BE\u09B0 \u0995\u09A5\u09BE \u098F\u0996\u09A8\u09CB \u09AE\u09A8\u09C7 \u09AA\u09A1\u09BC\u09C7?" },
+  { id: "t_fam_28", type: "truth", category: "family", text: "\u09B8\u0995\u09BE\u09B2\u09C7 \u0998\u09C1\u09AE \u09A5\u09C7\u0995\u09C7 \u0993\u09A0\u09BE\u09B0 \u09AA\u09B0 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09CD\u09B0\u09A5\u09AE \u0995\u09BE\u099C \u0995\u09C0 \u09B9\u09AF\u09BC?" },
+  { id: "t_fam_29", type: "truth", category: "family", text: "\u0995\u09CB\u09A8 \u098F\u0995\u099F\u09BE \u09AC\u0987 \u09AC\u09BE \u09B8\u09BF\u09A8\u09C7\u09AE\u09BE \u09AF\u09BE \u09A4\u09C1\u09AE\u09BF \u09AC\u09BE\u09B0\u09AC\u09BE\u09B0 \u09A6\u09C7\u0996\u09A4\u09C7 \u09AA\u09BE\u09B0\u09CB?" },
+  { id: "t_fam_30", type: "truth", category: "family", text: "\u099B\u09C1\u099F\u09BF\u09B0 \u09A6\u09BF\u09A8\u09C7 \u0995\u09CB\u09A8\u09CB \u0995\u09BE\u099C \u09A8\u09BE \u09A5\u09BE\u0995\u09B2\u09C7 \u09A4\u09C1\u09AE\u09BF \u09AA\u09C1\u09B0\u09CB \u09A6\u09BF\u09A8 \u0995\u09C0\u09AD\u09BE\u09AC\u09C7 \u0995\u09BE\u099F\u09BE\u0993?" },
+  { id: "t_fam_31", type: "truth", category: "family", text: "\u09AC\u09BE\u09B8\u09BE\u09AF\u09BC \u09B8\u09AC\u09BE\u09B0 \u0986\u0997\u09C7 \u0998\u09C1\u09AE \u09A5\u09C7\u0995\u09C7 \u0995\u09C7 \u0993\u09A0\u09C7 \u0986\u09B0 \u09B8\u09AC\u09BE\u09B0 \u09AA\u09B0\u09C7 \u0995\u09C7?" },
+  { id: "t_fam_32", type: "truth", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09CD\u09B0\u09A5\u09AE \u09B9\u09BE\u09A4\u0996\u09B0\u099A \u09AC\u09BE \u09AA\u09CD\u09B0\u09A5\u09AE \u0989\u09AA\u09BE\u09B0\u09CD\u099C\u09A8 \u09A6\u09BF\u09AF\u09BC\u09C7 \u0995\u09C0 \u0995\u09BF\u09A8\u09C7\u099B\u09BF\u09B2\u09C7?" },
+  { id: "t_fam_33", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09B0 \u0995\u09CB\u09A8 \u0997\u09BE\u09A8 \u09B6\u09C1\u09A8\u09B2\u09C7 \u098F\u0996\u09A8\u09CB \u09AE\u09A8 \u09AD\u09BE\u09B2\u09CB \u09B9\u09AF\u09BC\u09C7 \u09AF\u09BE\u09AF\u09BC?" },
+  { id: "t_fam_34", type: "truth", category: "family", text: "\u09AA\u099B\u09A8\u09CD\u09A6\u09C7\u09B0 \u09AB\u09B2\u09C7\u09B0 \u09A8\u09BE\u09AE \u0995\u09C0 \u2014 \u0986\u09AE, \u0995\u09BE\u0981\u09A0\u09BE\u09B2, \u09B2\u09BF\u099A\u09C1 \u09A8\u09BE\u0995\u09BF \u0985\u09A8\u09CD\u09AF \u0995\u09BF\u099B\u09C1?" },
+  { id: "t_fam_35", type: "truth", category: "family", text: "\u09AA\u09B0\u09BF\u09AC\u09BE\u09B0\u09C7\u09B0 \u0995\u09BE\u09B0 \u09B8\u09BE\u09A5\u09C7 \u09A4\u09C1\u09AE\u09BF \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u0986\u09A1\u09CD\u09A1\u09BE \u09A6\u09BE\u0993?" },
+  { id: "t_fam_36", type: "truth", category: "family", text: "\u09AC\u09BE\u09B8\u09BE\u09AF\u09BC \u0995\u0996\u09A8\u09CB \u09B0\u09BE\u09A8\u09CD\u09A8\u09BE \u0995\u09B0\u09A4\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u0995\u09CB\u09A8\u09CB \u09AE\u099C\u09BE\u09B0 \u0985\u0998\u099F\u09A8 \u0998\u099F\u09C7\u099B\u09C7?" },
+  { id: "t_fam_37", type: "truth", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AE\u09A4\u09C7 \u09B8\u09C1\u0996\u09C0 \u09A5\u09BE\u0995\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B8\u09B9\u099C \u0989\u09AA\u09BE\u09AF\u09BC \u0995\u09C0?" },
+  { id: "t_fam_38", type: "truth", category: "family", text: "\u09AA\u09BE\u09B9\u09BE\u09A1\u09BC \u09A8\u09BE\u0995\u09BF \u09B8\u09AE\u09C1\u09A6\u09CD\u09B0 \u2014 \u0995\u09CB\u09A8\u099F\u09BE \u09A4\u09CB\u09AE\u09BE\u09B0 \u09AC\u09C7\u09B6\u09BF \u09AA\u099B\u09A8\u09CD\u09A6 \u098F\u09AC\u0982 \u0995\u09C7\u09A8?" },
+  { id: "t_fam_39", type: "truth", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09AF\u09BC \u0995\u09CB\u09A8 \u0997\u09B2\u09CD\u09AA \u09AC\u09BE \u09B0\u09C2\u09AA\u0995\u09A5\u09BE \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u099B\u09BF\u09B2?" },
+  { id: "t_fam_40", type: "truth", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09A8\u09BE\u09AE\u09C7\u09B0 \u0985\u09B0\u09CD\u09A5 \u0995\u09C0 \u098F\u09AC\u0982 \u09A8\u09BE\u09AE\u099F\u09BE \u0995\u09C7 \u09B0\u09C7\u0996\u09C7\u099B\u09BF\u09B2\u09C7\u09A8?" },
+  { id: "t_fam_41", type: "truth", category: "family", text: "\u0995\u09CB\u09A8 \u098F\u0995\u099F\u09BE \u099B\u09CB\u099F \u099C\u09BF\u09A8\u09BF\u09B8 \u09A4\u09CB\u09AE\u09BE\u0995\u09C7 \u09AE\u09C1\u09B9\u09C2\u09B0\u09CD\u09A4\u09C7\u0987 \u0986\u09A8\u09A8\u09CD\u09A6 \u09A6\u09C7\u09AF\u09BC?" },
+  { id: "t_fam_42", type: "truth", category: "family", text: "\u0986\u0997\u09C7\u09B0 \u09AC\u099B\u09B0\u09C7\u09B0 \u0995\u09CB\u09A8 \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u0985\u09B0\u09CD\u099C\u09A8\u099F\u09BE\u09B0 \u099C\u09A8\u09CD\u09AF \u09A4\u09C1\u09AE\u09BF \u0997\u09B0\u09CD\u09AC\u09BF\u09A4?" },
+  { id: "t_fam_43", type: "truth", category: "family", text: "\u09AD\u09AC\u09BF\u09B7\u09CD\u09AF\u09A4\u09C7 \u09A8\u09BF\u099C\u09C7\u09B0 \u09B8\u09CD\u09AC\u09AA\u09CD\u09A8\u09C7\u09B0 \u09AC\u09BE\u09A1\u09BC\u09BF\u099F\u09BE \u09A6\u09C7\u0996\u09A4\u09C7 \u0995\u09C7\u09AE\u09A8 \u09B9\u09AC\u09C7?" },
+  // ================= FAMILY - Dare (43) =================
+  { id: "d_fam_1", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B0\u09C1\u09AE\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09B0\u09BF\u09B7\u09CD\u0995\u09BE\u09B0 \u0995\u09CB\u09A3\u09BE\u099F\u09BE\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fam_2", type: "dare", category: "family", text: '\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09B0 \u09AE\u09A4\u09CB \u09AE\u09BF\u09B7\u09CD\u099F\u09BF \u0997\u09B2\u09BE\u09AF\u09BC "\u0986\u09AE\u09BE\u09B0 \u0996\u09C1\u09AC \u0995\u09CD\u09B7\u09C1\u09A7\u09BE \u09B2\u09C7\u0997\u09C7\u099B\u09C7" \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fam_3", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u0996\u09BE\u09AC\u09BE\u09B0 \u09AC\u09BE \u09B8\u09CD\u09A8\u09CD\u09AF\u09BE\u0995\u09B8 \u09B9\u09BE\u09A4\u09C7 \u09A5\u09BE\u0995\u09B2\u09C7 \u09B8\u09C7\u099F\u09BE\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993 (\u09A8\u09BE \u09A5\u09BE\u0995\u09B2\u09C7 Done \u099A\u09BE\u09AA\u09CB)\u0964" },
+  { id: "d_fam_4", type: "dare", category: "family", text: "\u09AA\u09B0\u09BF\u09AC\u09BE\u09B0\u09C7\u09B0 \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u098F\u0995\u099C\u09A8\u0995\u09C7 \u09A7\u09A8\u09CD\u09AF\u09AC\u09BE\u09A6 \u099C\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u098F\u0995\u099F\u09BE \u09AD\u09AF\u09BC\u09C7\u09B8 \u09B2\u09BE\u0987\u09A8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_5", type: "dare", category: "family", text: "\u098F\u0995 \u0997\u09CD\u09B2\u09BE\u09B8 \u09AA\u09BE\u09A8\u09BF \u0996\u09C7\u09AF\u09BC\u09C7 \u098F\u0995\u099F\u09BE \u09AB\u09BF\u099F\u09A8\u09C7\u09B8 \u09B0\u09BF\u09AD\u09BF\u0989 \u09A6\u09BF\u09AF\u09BC\u09C7 Done \u099A\u09BE\u09AA\u09CB \u09AC\u09BE \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_6", type: "dare", category: "family", text: "\u09A6\u09BE\u0981\u09A1\u09BC\u09BF\u09AF\u09BC\u09C7 \u09E7\u09E6 \u09AC\u09BE\u09B0 \u09B9\u09BE\u09B2\u0995\u09BE \u09B8\u09CD\u099F\u09CD\u09B0\u09C7\u099A \u09AC\u09BE \u099C\u09BE\u09AE\u09CD\u09AA\u09BF\u0982 \u099C\u09CD\u09AF\u09BE\u0995 \u0995\u09B0\u09CB, \u09A4\u09BE\u09B0\u09AA\u09B0 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fam_7", type: "dare", category: "family", text: "\u098F\u0995\u099F\u09BF \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u09AA\u09CD\u09B0\u09AC\u099A\u09A8 \u09AC\u09BE \u099B\u09A1\u09BC\u09BE \u09A8\u09BE\u099F\u0995\u09C0\u09AF\u09BC \u0997\u09B2\u09BE\u09AF\u09BC \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_8", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B9\u09BE\u09A4\u09C7\u09B0 \u0995\u09BE\u099B\u09C7 \u09A5\u09BE\u0995\u09BE \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u09E9\u099F\u09BF \u09B0\u0999\u09BF\u09A8 \u099C\u09BF\u09A8\u09BF\u09B8 \u098F\u0995\u09B8\u09BE\u09A5\u09C7 \u09B8\u09BE\u099C\u09BF\u09AF\u09BC\u09C7 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_9", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u099B\u09A8\u09CD\u09A6\u09C7\u09B0 \u098F\u0995\u099F\u09BF \u099B\u09AC\u09BF\u09B0 \u09AC\u09BE \u09AC\u0987\u09AF\u09BC\u09C7\u09B0 \u09AE\u09B2\u09BE\u099F\u09C7\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_10", type: "dare", category: "family", text: "\u099C\u09BE\u09A8\u09BE\u09B2\u09BE \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AC\u09BE\u0987\u09B0\u09C7\u09B0 \u0986\u0995\u09BE\u09B6 \u09AC\u09BE \u09A6\u09C3\u09B6\u09CD\u09AF\u09C7\u09B0 \u098F\u0995\u099F\u09BF \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_11", type: "dare", category: "family", text: "\u0998\u09B0\u09C7\u09B0 \u0995\u09CB\u09A8\u09CB \u098F\u0995\u099F\u09BE \u0997\u09BE\u099B, \u09AB\u09C1\u09B2 \u09AC\u09BE \u09B8\u09AC\u09C1\u099C \u09AA\u09BE\u09A4\u09BE\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fam_12", type: "dare", category: "family", text: '\u098F\u0995\u099F\u09BF \u09AA\u09C1\u09B0\u09CB\u09A8\u09CB \u09AC\u09BE\u0982\u09B2\u09BE \u099B\u09A1\u09BC\u09BE ("\u0986\u09AF\u09BC \u0986\u09AF\u09BC \u099A\u09BE\u0981\u09A6 \u09AE\u09BE\u09AE\u09BE" \u09AC\u09BE "\u09B9\u09BE\u099F\u09CD\u099F\u09BF\u09AE\u09BE \u099F\u09BF\u09AE \u099F\u09BF\u09AE") \u0997\u09C1\u09A8\u0997\u09C1\u09A8 \u0995\u09B0\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fam_13", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u098F\u0996\u09A8\u0995\u09BE\u09B0 \u099A\u09BE\u09AF\u09BC\u09C7\u09B0/\u0995\u09AB\u09BF\u09B0 \u0995\u09BE\u09AA \u0985\u09A5\u09AC\u09BE \u09AA\u09BE\u09A8\u09BF\u09B0 \u09AC\u09CB\u09A4\u09B2\u09C7\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_14", type: "dare", category: "family", text: "\u099F\u09C7\u09AC\u09BF\u09B2\u09C7\u09B0 \u09AC\u09BE \u09AC\u09BF\u099B\u09BE\u09A8\u09BE\u09B0 \u0993\u09AA\u09B0\u09C7\u09B0 \u09E8\u099F\u09BF \u098F\u09B2\u09CB\u09AE\u09C7\u09B2\u09CB \u099C\u09BF\u09A8\u09BF\u09B8 \u098F\u0996\u09A8\u0987 \u0997\u09C1\u099B\u09BF\u09AF\u09BC\u09C7 Done \u099A\u09BE\u09AA\u09CB!" },
+  { id: "d_fam_15", type: "dare", category: "family", text: "\u09AA\u09B0\u09BF\u09AC\u09BE\u09B0\u09C7\u09B0 \u09B8\u09AC\u09BE\u0987\u0995\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7 \u09E8 \u09B2\u09BE\u0987\u09A8\u09C7\u09B0 \u098F\u0995\u099F\u09BE \u09AE\u09BF\u09B7\u09CD\u099F\u09BF \u09B6\u09C1\u09AD\u09C7\u099A\u09CD\u099B\u09BE \u09AE\u09C7\u09B8\u09C7\u099C \u09AD\u09AF\u09BC\u09C7\u09B8\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_16", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u09B0\u0999\u09C7\u09B0 \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u098F\u0995\u099F\u09BF \u099C\u09BF\u09A8\u09BF\u09B8\u09C7\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_17", type: "dare", category: "family", text: "\u09AC\u09B8\u09BE\u09AF\u09BC \u09A5\u09BE\u0995\u09BE \u0985\u09AC\u09B8\u09CD\u09A5\u09BE\u09AF\u09BC \u09B8\u09CB\u099C\u09BE \u09B9\u09AF\u09BC\u09C7 \u09E7\u09E6 \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1 \u0997\u09AD\u09C0\u09B0 \u09B6\u09CD\u09AC\u09BE\u09B8-\u09AA\u09CD\u09B0\u09B6\u09CD\u09AC\u09BE\u09B8 \u09A8\u09BE\u0993, \u09A4\u09BE\u09B0\u09AA\u09B0 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fam_18", type: "dare", category: "family", text: '\u098F\u0995\u099F\u09BE \u09B8\u09BE\u09A6\u09BE \u0995\u09BE\u0997\u099C\u09C7 \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u0995\u09B0\u09C7 "Smile!" \u09B2\u09BF\u0996\u09C7 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fam_19", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u09B0\u09BE\u09A8\u09CD\u09A8\u09BE\u09B0 \u09B0\u09C7\u09B8\u09BF\u09AA\u09BF \u09E9\u099F\u09BF \u09B8\u09B9\u099C \u09A7\u09BE\u09AA\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F\u09C7 \u09AC\u09B2\u09CB\u0964" },
+  { id: "d_fam_20", type: "dare", category: "family", text: "\u0986\u09B6\u09C7\u09AA\u09BE\u09B6\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09A8\u09B0\u09AE \u099C\u09BF\u09A8\u09BF\u09B8\u099F\u09BE (\u09AC\u09BE\u09B2\u09BF\u09B6/\u0995\u09AE\u09CD\u09AC\u09B2/\u0995\u09C1\u09B6\u09A8) \u09A6\u09C7\u0996\u09BF\u09AF\u09BC\u09C7 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_21", type: "dare", category: "family", text: "\u0998\u09B0\u09C7\u09B0 \u09A6\u09C7\u09AF\u09BC\u09BE\u09B2 \u0998\u09A1\u09BC\u09BF \u09AC\u09BE \u09B9\u09BE\u09A4\u0998\u09A1\u09BC\u09BF\u09B0 \u098F\u0995\u099F\u09BE \u0995\u09CD\u09B2\u09CB\u099C-\u0986\u09AA \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_22", type: "dare", category: "family", text: "\u099B\u09CB\u099F\u09A6\u09C7\u09B0 \u09AE\u09A4\u09CB \u0989\u099A\u09CD\u099B\u09CD\u09AC\u09B8\u09BF\u09A4 \u09B9\u09AF\u09BC\u09C7 \u09A8\u09BF\u099C\u09C7\u09B0 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u0996\u09BE\u09AC\u09BE\u09B0\u09C7\u09B0 \u09A8\u09BE\u09AE \u09E9 \u09AC\u09BE\u09B0 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_23", type: "dare", category: "family", text: "\u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09B8\u09AC\u09BE\u09B0 \u099C\u09A8\u09CD\u09AF \u098F\u0995\u099F\u09BE \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u0987\u09A4\u09BF\u09AC\u09BE\u099A\u0995 \u09AC\u09BE\u09A3\u09C0 \u09AC\u09BE \u09B6\u09C1\u09AD\u0995\u09BE\u09AE\u09A8\u09BE \u09B2\u09C7\u0996\u09CB\u0964" },
+  { id: "d_fam_24", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B0\u09C1\u09AE\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AA\u09C1\u09B0\u09CB\u09A8\u09CB \u09AC\u09BE \u09B8\u09CD\u09AE\u09C3\u09A4\u09BF\u09AE\u09AF\u09BC \u098F\u0995\u099F\u09BF \u099C\u09BF\u09A8\u09BF\u09B8\u09C7\u09B0 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_25", type: "dare", category: "family", text: "\u0995\u09CB\u09A8\u09CB \u098F\u0995\u099F\u09BF \u09A6\u09C7\u09B6\u09C0\u09AF\u09BC \u09AB\u09B2\u09C7\u09B0 \u09AA\u09CD\u09B0\u09B6\u0982\u09B8\u09BE \u0995\u09B0\u09C7 \u099B\u09CB\u099F\u09CD\u099F \u098F\u0995\u099F\u09BE \u09AD\u09AF\u09BC\u09C7\u09B8 \u09B0\u09BF\u09AD\u09BF\u0989 \u09A6\u09BE\u0993!" },
+  { id: "d_fam_26", type: "dare", category: "family", text: "\u09AA\u09BE\u0981\u099A\u099F\u09BF \u09AC\u09BE\u0982\u09B2\u09BE \u09AB\u09C1\u09B2\u09C7\u09B0 \u09A8\u09BE\u09AE \u098F\u0995 \u09A8\u09BF\u0983\u09B6\u09CD\u09AC\u09BE\u09B8\u09C7 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_27", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09BE\u09AF\u09BC\u09C7\u09B0 \u0995\u09BE\u099B\u09C7\u09B0 \u0995\u09BE\u09B0\u09CD\u09AA\u09C7\u099F/\u099F\u09BE\u0987\u09B2\u09B8 \u0985\u09A5\u09AC\u09BE \u09AA\u09BE\u09AA\u09CB\u09B6\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u09A5\u09BE\u09AE\u09CD\u09AC\u09B8-\u0986\u09AA \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_28", type: "dare", category: "family", text: "\u0986\u09AC\u09B9\u09BE\u0993\u09AF\u09BC\u09BE \u09B8\u0982\u09AC\u09BE\u09A6 \u09AA\u09BE\u09A0\u0995\u09C7\u09B0 \u09AE\u09A4\u09CB \u0986\u099C\u0995\u09C7\u09B0 \u0986\u09AC\u09B9\u09BE\u0993\u09AF\u09BC\u09BE \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fam_29", type: "dare", category: "family", text: "\u0995\u09BE\u0997\u099C\u09C7 \u098F\u0995\u099F\u09BF \u099B\u09CB\u099F\u09CD\u099F \u09A8\u09CC\u0995\u09BE \u09AC\u09BE \u09AB\u09C1\u09B2 \u098F\u0981\u0995\u09C7 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_30", type: "dare", category: "family", text: "\u09AA\u09BE\u0981\u099A\u099F\u09BF \u09AC\u09BE\u0982\u09B2\u09BE\u09B0 \u09A8\u09A6\u09C0\u09B0 \u09A8\u09BE\u09AE \u09A6\u09CD\u09B0\u09C1\u09A4 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_31", type: "dare", category: "family", text: "\u099A\u09CB\u0996 \u09AC\u09A8\u09CD\u09A7 \u0995\u09B0\u09C7 \u09A6\u09C1\u0987 \u09B9\u09BE\u09A4\u09C7\u09B0 \u09A4\u09B0\u09CD\u099C\u09A8\u09C0 \u0986\u0999\u09C1\u09B2 \u098F\u0995\u09B8\u09BE\u09A5\u09C7 \u099B\u09CB\u0981\u09AF\u09BC\u09BE\u09A8\u09CB\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09CB, \u09A4\u09BE\u09B0\u09AA\u09B0 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fam_32", type: "dare", category: "family", text: "\u09B0\u09BE\u09A8\u09CD\u09A8\u09BE\u0998\u09B0\u09C7\u09B0 \u09AC\u09BE \u09A1\u09BE\u0987\u09A8\u09BF\u0982 \u099F\u09C7\u09AC\u09BF\u09B2\u09C7\u09B0 \u0995\u09CB\u09A8\u09CB \u098F\u0995\u099F\u09BF \u09B8\u09C1\u09A8\u09CD\u09A6\u09B0 \u09AC\u09BE\u09B8\u09A8 \u09AC\u09BE \u099A\u09BE\u09AE\u099A\u09C7\u09B0 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_33", type: "dare", category: "family", text: "\u098F\u0987 \u0997\u09CD\u09B0\u09C1\u09AA\u09C7 \u09A5\u09BE\u0995\u09BE \u09B8\u09AC\u09BE\u09B0 \u099C\u09A8\u09CD\u09AF \u098F\u0995\u099F\u09BF \u09AE\u099C\u09BE\u09B0 \u09AA\u09BE\u09B0\u09BF\u09AC\u09BE\u09B0\u09BF\u0995 \u0985\u09CD\u09AF\u09BE\u0993\u09AF\u09BC\u09BE\u09B0\u09CD\u09A1\u09C7\u09B0 \u09A8\u09BE\u09AE \u0998\u09CB\u09B7\u09A3\u09BE \u0995\u09B0\u09CB (\u099A\u09CD\u09AF\u09BE\u099F\u09C7)\u0964" },
+  { id: "d_fam_34", type: "dare", category: "family", text: "\u098F\u0995\u099F\u09BF \u09B6\u09C1\u09A6\u09CD\u09A7 \u09AC\u09BE\u0982\u09B2\u09BE \u09AC\u09BE\u0995\u09CD\u09AF \u099F\u09BE\u09A8\u09BE \u09EB \u09AC\u09BE\u09B0 \u09AD\u09C1\u09B2 \u099B\u09BE\u09A1\u09BC\u09BE \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_35", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0995\u09BE\u099B\u09C7\u09B0 \u09A6\u09B0\u099C\u09BE\u09B0 \u09B9\u09CD\u09AF\u09BE\u09A8\u09CD\u09A1\u09C7\u09B2 \u09AC\u09BE \u09A4\u09BE\u09B2\u09BE\u09B0 \u098F\u0995\u099F\u09BE \u09B0\u09B9\u09B8\u09CD\u09AF\u09AE\u09AF\u09BC \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fam_36", type: "dare", category: "family", text: "\u09AC\u09AF\u09BC\u09B8\u09CD\u0995 \u09A6\u09BE\u09A6\u09C1/\u09A8\u09BE\u09A8\u09C1\u09B0 \u09AE\u09A4\u09CB \u09AE\u09BF\u09B7\u09CD\u099F\u09BF \u09B8\u09CD\u09A8\u09C7\u09B9\u09C7\u09B0 \u0997\u09B2\u09BE\u09AF\u09BC \u09B8\u09AC\u09BE\u0987\u0995\u09C7 \u0986\u09B6\u09C0\u09B0\u09CD\u09AC\u09BE\u09A6 \u0995\u09B0\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_37", type: "dare", category: "family", text: "\u098F\u0995\u099F\u09BE \u09B9\u09BE\u09A4\u09C7\u09B0 \u0998\u09A1\u09BC\u09BF \u09AC\u09BE \u09AC\u09CD\u09B0\u09C7\u09B8\u09B2\u09C7\u099F/\u0986\u0982\u099F\u09BF (\u09AC\u09BE \u09B9\u09BE\u09A4\u09C7\u09B0 \u09B0\u09C7\u0996\u09BE\u09B0) \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_38", type: "dare", category: "family", text: "\u09A6\u09BE\u0981\u09A1\u09BC\u09BF\u09AF\u09BC\u09C7 \u09E7\u09E6 \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1 \u0997\u09CB\u09A1\u09BC\u09BE\u09B2\u09BF\u09B0 \u0993\u09AA\u09B0 \u09AD\u09B0 \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AC\u09CD\u09AF\u09BE\u09B2\u09C7\u09A8\u09CD\u09B8 \u0995\u09B0\u09C7 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fam_39", type: "dare", category: "family", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u099B\u09A8\u09CD\u09A6\u09C7\u09B0 \u098F\u0995\u099F\u09BF \u09B6\u09AC\u09CD\u09A6\u09C7\u09B0 \u09A8\u09BE\u09AE \u09B2\u09C7\u0996\u09CB \u098F\u09AC\u0982 \u0995\u09C7\u09A8 \u09AA\u099B\u09A8\u09CD\u09A6 \u09A4\u09BE \u09E7 \u09B2\u09BE\u0987\u09A8\u09C7 \u09AC\u09B2\u09CB\u0964" },
+  { id: "d_fam_40", type: "dare", category: "family", text: "\u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09B0 \u09AA\u099B\u09A8\u09CD\u09A6\u09C7\u09B0 \u099F\u09BF\u09AD\u09BF \u0985\u09A8\u09C1\u09B7\u09CD\u09A0\u09BE\u09A8\u09C7\u09B0 \u09A5\u09BF\u09AE \u09AE\u09BF\u0989\u099C\u09BF\u0995 \u09AE\u09C1\u0996\u09C7 \u09AC\u09BE\u099C\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_41", type: "dare", category: "family", text: "\u0995\u09BE\u0997\u099C\u09C7 \u098F\u0995\u099F\u09BF \u099B\u09CB\u099F\u09CD\u099F \u0998\u09B0 \u0993 \u09B8\u09C2\u09B0\u09CD\u09AF \u098F\u0981\u0995\u09C7 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fam_42", type: "dare", category: "family", text: "\u09AA\u09B0\u09BF\u09AC\u09BE\u09B0\u09C7\u09B0 \u098F\u0995\u099C\u09A8 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u09AE\u09BE\u09A8\u09C1\u09B7\u0995\u09C7 \u09AE\u09A8\u09C7 \u0995\u09B0\u09C7 \u09A4\u09BE\u0995\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7 \u09AD\u09BE\u09B2\u09CB \u098F\u0995\u099F\u09BF \u09B8\u09CD\u09AE\u09C3\u09A4\u09BF \u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09B2\u09C7\u0996\u09CB\u0964" },
+  { id: "d_fam_43", type: "dare", category: "family", text: "\u0995\u09CB\u09A8\u09CB \u098F\u0995\u099F\u09BF \u0997\u09CD\u09B2\u09BE\u09B8 \u09AC\u09BE \u09AC\u09BE\u099F\u09BF \u099A\u09BE\u09AE\u099A \u09A6\u09BF\u09AF\u09BC\u09C7 \u09B9\u09BE\u09B2\u0995\u09BE \u099F\u09C1\u0982 \u0995\u09B0\u09C7 \u098F\u0995\u099F\u09BE \u09AE\u09BF\u09B7\u09CD\u099F\u09BF \u09AE\u09BF\u0989\u099C\u09BF\u0995 \u09AC\u09BE\u099C\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  // ================= FUNNY - Truth (44) =================
+  { id: "t_fun_1", type: "truth", category: "funny", text: "\u098F\u0995\u099F\u09BE \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u0985\u09AD\u09CD\u09AF\u09BE\u09B8 \u09AC\u09B2\u09CB \u09AF\u09C7\u099F\u09BE \u098F\u0995\u09BE \u09A5\u09BE\u0995\u09B2\u09C7 \u09A4\u09C1\u09AE\u09BF \u09AE\u09BE\u099D\u09C7 \u09AE\u09BE\u099D\u09C7\u0987 \u0995\u09B0\u09CB!" },
+  { id: "t_fun_2", type: "truth", category: "funny", text: "\u0995\u09CB\u09A8 \u0996\u09BE\u09AC\u09BE\u09B0 \u09A6\u09C1\u099F\u09CB \u09AE\u09BF\u09B6\u09BF\u09AF\u09BC\u09C7 \u0996\u09C7\u09B2\u09C7 \u09B8\u09AC\u09BE\u0987 \u09AA\u09BE\u0997\u09B2 \u09AC\u09B2\u09AC\u09C7, \u0995\u09BF\u09A8\u09CD\u09A4\u09C1 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u099B\u09A8\u09CD\u09A6?" },
+  { id: "t_fun_3", type: "truth", category: "funny", text: "\u09B8\u0995\u09BE\u09B2\u09C7 \u0985\u09CD\u09AF\u09BE\u09B2\u09BE\u09B0\u09CD\u09AE \u09AC\u09A8\u09CD\u09A7 \u0995\u09B0\u09C7 \u09B8\u09B0\u09CD\u09AC\u09CB\u099A\u09CD\u099A \u0995\u09A4 \u0998\u09A3\u09CD\u099F\u09BE \u09AC\u09C7\u09B6\u09BF \u0998\u09C1\u09AE\u09BF\u09AF\u09BC\u09C7\u099B?" },
+  { id: "t_fun_4", type: "truth", category: "funny", text: "\u09AB\u09CB\u09A8 \u09B9\u09BE\u09A4\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7 \u09AB\u09CB\u09A8\u0987 \u0996\u09C1\u0981\u099C\u09C7\u099B \u2014 \u098F\u09AE\u09A8 \u0998\u099F\u09A8\u09BE \u0995\u09AF\u09BC\u09AC\u09BE\u09B0 \u0998\u099F\u09C7\u099B\u09C7?" },
+  { id: "t_fun_5", type: "truth", category: "funny", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09A6\u09C7\u0996\u09BE \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B9\u09BE\u09B8\u09CD\u09AF\u0995\u09B0 \u09B8\u09CD\u09AC\u09AA\u09CD\u09A8 \u0995\u09CB\u09A8\u099F\u09BE?" },
+  { id: "t_fun_6", type: "truth", category: "funny", text: "\u0995\u09CB\u09A8 \u0995\u09BE\u09B0\u09CD\u099F\u09C1\u09A8 \u099A\u09B0\u09BF\u09A4\u09CD\u09B0\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09CD\u09AC\u09AD\u09BE\u09AC \u09B9\u09C1\u09AC\u09B9\u09C1 \u09AE\u09BF\u09B2\u09C7 \u09AF\u09BE\u09AF\u09BC?" },
+  { id: "t_fun_7", type: "truth", category: "funny", text: "\u0985\u099F\u09CB\u0995\u09B0\u09C7\u0995\u09CD\u099F\u09C7\u09B0 \u0995\u09BE\u09B0\u09A3\u09C7 \u0995\u09CB\u09A8\u09CB \u09B9\u09BE\u09B8\u09CD\u09AF\u0995\u09B0 \u09AD\u09C1\u09B2 \u09AE\u09C7\u09B8\u09C7\u099C \u09AA\u09BE\u09A0\u09BF\u09AF\u09BC\u09C7\u099B\u09BF\u09B2\u09C7?" },
+  { id: "t_fun_8", type: "truth", category: "funny", text: "\u09B0\u09BE\u09B8\u09CD\u09A4\u09BE\u09AF\u09BC \u09B9\u09BE\u0981\u099F\u09A4\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u09A8\u09BF\u099C\u09C7\u0987 \u09A8\u09BF\u099C\u09C7\u0995\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7 \u09B9\u09C7\u09B8\u09C7\u099B \u098F\u09AE\u09A8 \u0998\u099F\u09A8\u09BE \u09AC\u09B2\u09CB!" },
+  { id: "t_fun_9", type: "truth", category: "funny", text: "\u098F\u0995\u099F\u09BE \u09AB\u09BE\u09B2\u09A4\u09C1 \u09AE\u09C1\u09AD\u09BF \u09AC\u09BE \u09A8\u09BE\u099F\u0995 \u09AC\u09B2\u09CB \u09AF\u09C7\u099F\u09BE \u09A4\u09C1\u09AE\u09BF \u09B2\u09C1\u0995\u09BF\u09AF\u09BC\u09C7 \u09AA\u09C1\u09B0\u09CB\u099F\u09BE \u09A6\u09C7\u0996\u09C7\u099B\u0964" },
+  { id: "t_fun_10", type: "truth", category: "funny", text: "\u099A\u09B6\u09AE\u09BE, \u099A\u09BE\u09AC\u09BF \u09AC\u09BE \u09AE\u09CB\u09AC\u09BE\u0987\u09B2 \u2014 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u0995\u09CB\u09A8 \u099C\u09BE\u09AF\u09BC\u0997\u09BE\u09AF\u09BC \u0996\u09C1\u0981\u099C\u09C7 \u09AA\u09C7\u09AF\u09BC\u09C7\u099B?" },
+  { id: "t_fun_11", type: "truth", category: "funny", text: "\u0986\u09AF\u09BC\u09A8\u09BE\u09B0 \u09B8\u09BE\u09AE\u09A8\u09C7 \u09A6\u09BE\u0981\u09A1\u09BC\u09BF\u09AF\u09BC\u09C7 \u0995\u0996\u09A8\u09CB \u0995\u09BF \u0995\u09B2\u09CD\u09AA\u09A8\u09BE\u09AF\u09BC \u0985\u09B8\u09CD\u0995\u09BE\u09B0 \u09AC\u09BE \u0987\u09A8\u09CD\u099F\u09BE\u09B0\u09AD\u09BF\u0989 \u09A6\u09BF\u09AF\u09BC\u09C7\u099B?" },
+  { id: "t_fun_12", type: "truth", category: "funny", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u0987\u0989\u099F\u09BF\u0989\u09AC \u09AC\u09BE \u09B0\u09BF\u09B2\u09B8 \u09AB\u09BF\u09A1\u09C7 \u098F\u0996\u09A8 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u0995\u09C0 \u09A7\u09B0\u09A8\u09C7\u09B0 \u09AD\u09BF\u09A1\u09BF\u0993 \u0986\u09B8\u09C7?" },
+  { id: "t_fun_13", type: "truth", category: "funny", text: '\u0985\u09A8\u09CD\u09AF \u0995\u09C7\u0989 \u09A1\u09BE\u0995\u09C7\u09A8\u09BF, \u09A4\u09AC\u09C1\u0993 \u09AD\u09C1\u09B2 \u0995\u09B0\u09C7 "\u099C\u09BF?" \u09AC\u09B2\u09C7 \u09B9\u09BE\u09A4 \u09A4\u09C1\u09B2\u09C7\u099B \u09AC\u09BE \u0998\u09C1\u09B0\u09C7 \u09A4\u09BE\u0995\u09BF\u09AF\u09BC\u09C7\u099B?' },
+  { id: "t_fun_14", type: "truth", category: "funny", text: "\u0997\u09CB\u09B8\u09B2\u09C7\u09B0 \u09B8\u09AE\u09AF\u09BC \u09AC\u09BE \u098F\u0995\u09BE \u0998\u09B0\u09C7 \u0995\u09CB\u09A8 \u0997\u09BE\u09A8\u099F\u09BE \u098F\u0995\u09A6\u09AE \u0995\u09A8\u09B8\u09BE\u09B0\u09CD\u099F \u09B8\u09CD\u099F\u09BE\u0987\u09B2\u09C7 \u0997\u09BE\u0993?" },
+  { id: "t_fun_15", type: "truth", category: "funny", text: "\u099C\u09C0\u09AC\u09A8\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0985\u09AA\u09CD\u09B0\u09AF\u09BC\u09CB\u099C\u09A8\u09C0\u09AF\u09BC \u099C\u09BF\u09A8\u09BF\u09B8 \u0995\u09CB\u09A8\u099F\u09BE \u09AF\u09C7\u099F\u09BE \u09A4\u09C1\u09AE\u09BF \u09B9\u09C1\u099F \u0995\u09B0\u09C7 \u0995\u09BF\u09A8\u09C7 \u09AB\u09C7\u09B2\u09C7\u099B\u09BF\u09B2\u09C7?" },
+  { id: "t_fun_16", type: "truth", category: "funny", text: '\u09B9\u09CB\u099F\u09C7\u09B2\u09C7 "Push" \u09B2\u09C7\u0996\u09BE \u09A6\u09B0\u099C\u09BE "Pull" \u0995\u09B0\u09A4\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u0995\u0996\u09A8\u09CB \u09A7\u09B0\u09BE \u0996\u09C7\u09AF\u09BC\u09C7\u099B?' },
+  { id: "t_fun_17", type: "truth", category: "funny", text: "\u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B9\u09BE\u09B8\u09CD\u09AF\u0995\u09B0 \u0985\u099C\u09C1\u09B9\u09BE\u09A4 \u0995\u09C0 \u09A6\u09BF\u09AF\u09BC\u09C7\u099B \u09AF\u09BE \u09AE\u09BE\u09A8\u09C1\u09B7 \u09AC\u09BF\u09B6\u09CD\u09AC\u09BE\u09B8\u0993 \u0995\u09B0\u09C7 \u09AB\u09C7\u09B2\u09C7\u099B\u09BF\u09B2?" },
+  { id: "t_fun_18", type: "truth", category: "funny", text: "\u09B0\u09BE\u09A4\u09C7 \u09AB\u09CD\u09B0\u09BF\u099C \u09A5\u09C7\u0995\u09C7 \u0996\u09BE\u09AC\u09BE\u09B0 \u099A\u09C1\u09B0\u09BF \u0995\u09B0\u09A4\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u0995\u0996\u09A8\u09CB \u09A7\u09B0\u09BE \u09AA\u09A1\u09BC\u09C7\u099B?" },
+  { id: "t_fun_19", type: "truth", category: "funny", text: "\u09B8\u09BF\u09A8\u09C7\u09AE\u09BE\u09B0 \u0995\u09CB\u09A8 \u09AD\u09AF\u09BC\u09C7\u09B0 \u09A6\u09C3\u09B6\u09CD\u09AF \u09A6\u09C7\u0996\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09B9\u09BE\u09B8\u09BF \u09AA\u09C7\u09AF\u09BC\u09C7\u099B\u09C7?" },
+  { id: "t_fun_20", type: "truth", category: "funny", text: "\u0995\u09CB\u09A8 \u098F\u0995\u099F\u09BE \u09B6\u09AC\u09CD\u09A6 \u09AC\u09BE \u0987\u0982\u09B0\u09C7\u099C\u09BF \u09AC\u09BE\u09A8\u09BE\u09A8 \u0986\u099C\u0993 \u09AC\u09BE\u09B0\u09AC\u09BE\u09B0 \u09AD\u09C1\u09B2 \u0995\u09B0\u09CB?" },
+  { id: "t_fun_21", type: "truth", category: "funny", text: "\u0998\u09B0\u09C7\u09B0 \u09B2\u09BE\u0987\u099F \u0985\u09AB \u0995\u09B0\u09C7 \u09A6\u09CC\u09A1\u09BC\u09C7 \u09AC\u09BF\u099B\u09BE\u09A8\u09BE\u09AF\u09BC \u09B2\u09BE\u09AB \u09A6\u09C7\u0993\u09AF\u09BC\u09BE\u09B0 \u0985\u09AD\u09CD\u09AF\u09BE\u09B8 \u098F\u0996\u09A8\u09CB \u0986\u099B\u09C7?" },
+  { id: "t_fun_22", type: "truth", category: "funny", text: "\u0995\u09CB\u09A8\u09CB \u09AE\u09BF\u099F\u09BF\u0982 \u09AC\u09BE \u0995\u09CD\u09B2\u09BE\u09B8\u09C7 \u0995\u09CD\u09AF\u09BE\u09AE\u09C7\u09B0\u09BE/\u09AE\u09BE\u0987\u0995 \u0985\u09A8 \u09A5\u09BE\u0995\u09BE \u0985\u09AC\u09B8\u09CD\u09A5\u09BE\u09AF\u09BC \u0995\u09CB\u09A8\u09CB \u09AE\u099C\u09BE\u09B0 \u09AD\u09C1\u09B2 \u0995\u09B0\u09C7\u099B?" },
+  { id: "t_fun_23", type: "truth", category: "funny", text: "\u09B9\u09C1\u099F \u0995\u09B0\u09C7 \u098F\u09B2\u09BF\u09AF\u09BC\u09C7\u09A8\u09B0\u09BE \u09A4\u09CB\u09AE\u09BE\u0995\u09C7 \u0995\u09BF\u09A1\u09A8\u09CD\u09AF\u09BE\u09AA \u0995\u09B0\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7 \u0997\u09C7\u09B2\u09C7 \u09AA\u09CD\u09B0\u09A5\u09AE \u0995\u09C0 \u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u0995\u09B0\u09AC\u09C7?" },
+  { id: "t_fun_24", type: "truth", category: "funny", text: "\u09B0\u09BE\u09B8\u09CD\u09A4\u09BE\u09AF\u09BC \u09B9\u09CB\u0981\u099A\u099F \u0996\u09C7\u09AF\u09BC\u09C7 \u09AA\u09A1\u09BC\u09C7 \u09AF\u09BE\u0993\u09AF\u09BC\u09BE\u09B0 \u09AA\u09B0 \u0995\u09BF \u0986\u09B6\u09AA\u09BE\u09B6\u09C7 \u09A4\u09BE\u0995\u09BF\u09AF\u09BC\u09C7 \u098F\u09AE\u09A8 \u09AD\u09BE\u09AC \u0995\u09B0\u09C7\u099B \u09AF\u09C7\u09A8 \u0995\u09BF\u099B\u09C1\u0987 \u09B9\u09AF\u09BC\u09A8\u09BF?" },
+  { id: "t_fun_25", type: "truth", category: "funny", text: '\u0995\u0996\u09A8\u09CB \u0995\u09BF \u0995\u09BE\u09B0\u09CB \u09A8\u09BE\u09AE \u09AD\u09C1\u09B2\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u09AA\u09C1\u09B0\u09CB \u0997\u09B2\u09CD\u09AA \u099A\u09BE\u09B2\u09BF\u09AF\u09BC\u09C7 \u0997\u09C7\u099B "\u09AD\u09BE\u0987/\u0986\u09AA\u09C1" \u09AC\u09B2\u09C7?' },
+  { id: "t_fun_26", type: "truth", category: "funny", text: "\u0997\u09C1\u0997\u09B2\u09C7 \u09B8\u09BE\u09B0\u09CD\u099A \u0995\u09B0\u09BE \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u09AA\u09CD\u09B0\u09B6\u09CD\u09A8\u099F\u09BE \u0995\u09C0 \u099B\u09BF\u09B2?" },
+  { id: "t_fun_27", type: "truth", category: "funny", text: "\u098F\u0995\u09BE \u09B9\u09BE\u0981\u099F\u09BE\u09B0 \u09B8\u09AE\u09AF\u09BC \u0995\u0996\u09A8\u09CB \u0995\u09BF \u0995\u09B2\u09CD\u09AA\u09A8\u09BE\u09B0 \u09A4\u09B2\u09CB\u09AF\u09BC\u09BE\u09B0 \u09AC\u09BE \u09AB\u09C1\u099F\u09AC\u09B2 \u09A8\u09BF\u09AF\u09BC\u09C7 \u0996\u09C7\u09B2\u09C7\u099B?" },
+  { id: "t_fun_28", type: "truth", category: "funny", text: "\u098F\u0995\u099F\u09BE \u09B8\u09C1\u09AA\u09BE\u09B0\u09AA\u09BE\u0993\u09AF\u09BC\u09BE\u09B0 \u09AF\u09A6\u09BF \u098F\u0995\u09A6\u09AE \u09AB\u09BE\u09B2\u09A4\u09C1 \u09B9\u09AF\u09BC, \u09A4\u09C1\u09AE\u09BF \u0995\u09CB\u09A8\u099F\u09BE \u099A\u09BE\u0987\u09A4\u09C7?" },
+  { id: "t_fun_29", type: "truth", category: "funny", text: "\u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09AC\u09BE\u09B0 \u09B0\u09BF\u0993\u09AF\u09BC\u09BE\u099A \u0995\u09B0\u09BE \u09AB\u09BE\u09A8\u09BF \u09AD\u09BF\u09A1\u09BF\u0993 \u09AC\u09BE \u09AE\u09BF\u09AE \u0995\u09CB\u09A8\u099F\u09BE?" },
+  { id: "t_fun_30", type: "truth", category: "funny", text: "\u0998\u09C1\u09AE\u09C7\u09B0 \u09AE\u09A7\u09CD\u09AF\u09C7 \u0995\u09A5\u09BE \u09AC\u09B2\u09BE \u09AC\u09BE \u09B9\u09BE\u0981\u099F\u09BE\u09B0 \u0995\u09CB\u09A8\u09CB \u09AE\u099C\u09BE\u09B0 \u0985\u09AD\u09BF\u09AF\u09CB\u0997 \u09A4\u09CB\u09AE\u09BE\u09B0 \u09A8\u09BE\u09AE\u09C7 \u0986\u099B\u09C7?" },
+  { id: "t_fun_31", type: "truth", category: "funny", text: '\u0993\u09DF\u09C7\u099F\u09BE\u09B0 \u09AF\u0996\u09A8 \u09AC\u09B2\u09C7 "Enjoy your meal", \u09A4\u09C1\u09AE\u09BF \u0995\u09BF \u0995\u0996\u09A8\u09CB \u09AD\u09C1\u09B2 \u0995\u09B0\u09C7 "You too" \u09AC\u09B2\u09C7\u099B?' },
+  { id: "t_fun_32", type: "truth", category: "funny", text: "\u09AB\u09CB\u09A8 \u09B9\u09BE\u09A4\u09C7 \u0998\u09C1\u09AE\u09BF\u09AF\u09BC\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u09AB\u09CB\u09A8\u09C7\u09B0 \u0995\u09AA\u09BE\u09B2\u09C7 \u09AC\u09BE \u09AE\u09C1\u0996\u09C7 \u09AA\u09A1\u09BC\u09BE\u09B0 \u09B0\u09C7\u0995\u09B0\u09CD\u09A1 \u0995\u09AF\u09BC\u09AC\u09BE\u09B0?" },
+  { id: "t_fun_33", type: "truth", category: "funny", text: "\u0995\u09CB\u09A8\u09CB \u099A\u09C7\u09A8\u09BE \u09AE\u09BE\u09A8\u09C1\u09B7\u0995\u09C7 \u09AA\u09C7\u099B\u09A8 \u09A5\u09C7\u0995\u09C7 \u09A6\u09C7\u0996\u09C7 \u09A1\u09BE\u0995\u09A4\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7 \u09AA\u09B0\u09C7 \u09A6\u09C7\u0996\u09C7\u099B \u09B8\u09C7 \u09B8\u09AE\u09CD\u09AA\u09C2\u09B0\u09CD\u09A3 \u0985\u099A\u09C7\u09A8\u09BE?" },
+  { id: "t_fun_34", type: "truth", category: "funny", text: "\u09B8\u09BF\u09A8\u09C7\u09AE\u09BE\u09B0 \u0995\u09CB\u09A8 \u09A1\u09BE\u09AF\u09BC\u09B2\u0997\u099F\u09BE \u09A4\u09C1\u09AE\u09BF \u09AC\u09BE\u09B8\u09CD\u09A4\u09AC \u099C\u09C0\u09AC\u09A8\u09C7 \u0985\u0995\u09BE\u09B0\u09A3\u09C7 \u09AC\u09CD\u09AF\u09AC\u09B9\u09BE\u09B0 \u0995\u09B0\u09CB?" },
+  { id: "t_fun_35", type: "truth", category: "funny", text: "\u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u0995\u09CB\u09A8 \u0995\u09BE\u09B0\u09A3 \u09A6\u09C7\u0996\u09BF\u09AF\u09BC\u09C7 \u0995\u0996\u09A8\u09CB \u09B8\u09CD\u0995\u09C1\u09B2/\u0995\u09B2\u09C7\u099C/\u0995\u09BE\u099C \u09AB\u09BE\u0981\u0995\u09BF \u09A6\u09BF\u09AF\u09BC\u09C7\u099B?" },
+  { id: "t_fun_36", type: "truth", category: "funny", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AB\u09CB\u09A8\u09C7 \u098F\u09AE\u09A8 \u0995\u09CB\u09A8 \u0985\u09CD\u09AF\u09BE\u09AA \u0986\u099B\u09C7 \u09AF\u09C7\u099F\u09BE \u0997\u09A4 \u09EC \u09AE\u09BE\u09B8 \u0996\u09C1\u09B2\u09CB\u09A8\u09BF \u09A4\u09AC\u09C1\u0993 \u09A1\u09BF\u09B2\u09BF\u099F \u0995\u09B0\u09CB\u09A8\u09BF?" },
+  { id: "t_fun_37", type: "truth", category: "funny", text: "\u099A\u09C1\u09B2\u09C7\u09B0 \u0995\u09CB\u09A8\u09CB \u09AC\u09BF\u099A\u09BF\u09A4\u09CD\u09B0 \u0995\u09BE\u099F\u09BF\u0982 \u0995\u09B0\u09C7 \u09A8\u09BF\u099C\u09C7\u0995\u09C7 \u09B9\u09BF\u09B0\u09CB \u09AD\u09C7\u09AC\u09C7 \u09AA\u09B0\u09C7 \u0986\u09AB\u09B8\u09CB\u09B8 \u0995\u09B0\u09C7\u099B?" },
+  { id: "t_fun_38", type: "truth", category: "funny", text: "\u0995\u09CB\u09A8\u09CB \u09B8\u09BF\u09B0\u09BF\u09AF\u09BC\u09BE\u09B8 \u09AE\u09C1\u09B9\u09C2\u09B0\u09CD\u09A4\u09C7 \u09B9\u09BE\u09B8\u09BF \u0986\u099F\u0995\u09BE\u09A4\u09C7 \u09A8\u09BE \u09AA\u09C7\u09B0\u09C7 \u09AB\u09C7\u0981\u09B8\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7\u099B?" },
+  { id: "t_fun_39", type: "truth", category: "funny", text: "\u09B9\u09A0\u09BE\u09CE \u098F\u0995\u099F\u09BE \u09AE\u09B6\u09BE \u09AF\u09A6\u09BF \u09A4\u09CB\u09AE\u09BE\u09B0 \u0995\u09BE\u09A8\u09C7\u09B0 \u0995\u09BE\u099B\u09C7 \u098F\u09B8\u09C7 \u0997\u09BE\u09A8 \u0997\u09BE\u09AF\u09BC, \u09A4\u09C1\u09AE\u09BF \u0995\u09C0 \u09A1\u09BE\u09AF\u09BC\u09B2\u0997 \u09A6\u09C7\u09AC\u09C7?" },
+  { id: "t_fun_40", type: "truth", category: "funny", text: "\u098F\u0995\u099F\u09BE \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u099C\u09BF\u09A8\u09BF\u09B8 \u09AF\u09BE \u09A4\u09C1\u09AE\u09BF \u098F\u0996\u09A8\u09CB \u099B\u09CB\u099F\u09AC\u09C7\u09B2\u09BE\u09B0 \u09AE\u09A4\u09CB\u0987 \u09AC\u09BF\u09B6\u09CD\u09AC\u09BE\u09B8 \u0995\u09B0\u09A4\u09C7 \u09AD\u09BE\u09B2\u09CB\u09AC\u09BE\u09B8\u09CB!" },
+  { id: "t_fun_41", type: "truth", category: "funny", text: "\u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09C7\u09B6\u09BF \u09B2\u099C\u09CD\u099C\u09BE \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09B6\u09AA\u09BF\u0982 \u09AC\u09BE \u09A6\u09B0\u09A6\u09BE\u09AE \u0995\u09B0\u09BE\u09B0 \u0985\u09AD\u09BF\u099C\u09CD\u099E\u09A4\u09BE \u0995\u09CB\u09A8\u099F\u09BE?" },
+  { id: "t_fun_42", type: "truth", category: "funny", text: "\u0985\u09AD\u09CD\u09AF\u09BE\u09B8\u09AC\u09B6\u09A4 \u09AC\u09BE\u09B8\u09BE\u09B0 \u09AC\u09BE\u0987\u09B0\u09C7\u0993 \u09B8\u09CD\u09B2\u09BF\u09AA\u09BE\u09B0/\u09B2\u09C1\u0999\u09CD\u0997\u09BF \u09AC\u09BE \u098F\u09B2\u09CB\u09AE\u09C7\u09B2\u09CB \u09AA\u09CB\u09B6\u09BE\u0995\u09C7 \u09AC\u09C7\u09B0\u09BF\u09AF\u09BC\u09C7 \u0997\u09BF\u09AF\u09BC\u09C7\u099B?" },
+  { id: "t_fun_43", type: "truth", category: "funny", text: "\u09AF\u09A6\u09BF \u09A4\u09CB\u09AE\u09BE\u09B0 \u09AA\u09CB\u09B7\u09BE \u09AA\u09CD\u09B0\u09BE\u09A3\u09C0 \u09AC\u09BE \u0998\u09B0\u09C7\u09B0 \u09AB\u09CD\u09AF\u09BE\u09A8 \u0995\u09A5\u09BE \u09AC\u09B2\u09A4\u09C7 \u09AA\u09BE\u09B0\u09A4, \u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AE\u09CD\u09AA\u09B0\u09CD\u0995\u09C7 \u0995\u09C0 \u09A8\u09BE\u09B2\u09BF\u09B6 \u0995\u09B0\u09A4?" },
+  { id: "t_fun_44", type: "truth", category: "funny", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AE\u09A4\u09C7 \u098F\u0987 \u09AA\u09C3\u09A5\u09BF\u09AC\u09C0\u09A4\u09C7 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09BF\u09B0\u0995\u09CD\u09A4\u09BF\u0995\u09B0 \u0995\u09BF\u09A8\u09CD\u09A4\u09C1 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u09AE\u099C\u09BE\u09B0 \u09B6\u09AC\u09CD\u09A6 \u0995\u09CB\u09A8\u099F\u09BE?" },
+  // ================= FUNNY - Dare (43) =================
+  { id: "d_fun_1", type: "dare", category: "funny", text: "\u098F\u0995\u099C\u09A8 \u09AD\u09BF\u09B2\u09C7\u09A8\u09C7\u09B0 \u09AE\u09A4\u09CB \u0997\u09AE\u09CD\u09AD\u09C0\u09B0 \u0993 \u09B9\u09BE\u09B8\u09CD\u09AF\u0995\u09B0 \u09B9\u09BE\u09B8\u09BF \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fun_2", type: "dare", category: "funny", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AB\u09CB\u09A8\u09C7\u09B0 \u099A\u09BE\u09B0\u09CD\u099C\u09BE\u09B0\u0995\u09C7 \u09A7\u09A8\u09CD\u09AF\u09AC\u09BE\u09A6 \u099C\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u0985\u09B8\u09CD\u0995\u09BE\u09B0 \u09B8\u09CD\u09AA\u09BF\u099A \u09A6\u09BE\u0993 (\u09AD\u09AF\u09BC\u09C7\u09B8 \u09AC\u09BE \u099A\u09CD\u09AF\u09BE\u099F\u09C7)\u0964" },
+  { id: "d_fun_3", type: "dare", category: "funny", text: "\u098F\u0995\u099F\u09BE \u099A\u09BE\u09AE\u099A, \u09AC\u09BE\u09B2\u09BF\u09B6 \u09AC\u09BE \u0995\u09B2\u09AE\u09C7\u09B0 \u09AE\u099C\u09BE\u09B0 \u099F\u09BF\u09AD\u09BF \u09AC\u09BF\u099C\u09CD\u099E\u09BE\u09AA\u09A8 \u0995\u09B0\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fun_4", type: "dare", category: "funny", text: "\u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u098F\u0995\u099F\u09BF \u09AA\u09CD\u09B0\u09BE\u09A3\u09C0\u09B0 (\u09AC\u09BF\u09A1\u09BC\u09BE\u09B2/\u09AE\u09CB\u09B0\u0997/\u09AC\u09CD\u09AF\u09BE\u0999) \u09A8\u0995\u09B2 \u0986\u0993\u09AF\u09BC\u09BE\u099C \u0995\u09B0\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fun_5", type: "dare", category: "funny", text: "\u098F\u0995\u099F\u09BF \u09B8\u09BE\u09A6\u09BE \u0995\u09BE\u0997\u099C\u09C7 \u099A\u09CB\u0996 \u09AC\u09A8\u09CD\u09A7 \u0995\u09B0\u09C7 \u098F\u0995\u099F\u09BE \u09AE\u09C1\u0996 \u0986\u0981\u0995\u09CB \u0986\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fun_6", type: "dare", category: "funny", text: '\u09A4\u09CB\u09AE\u09BE\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AE\u099C\u09BE\u09B0 \u098F\u0995\u099F\u09BF "\u0985\u09AC\u09B8\u09CD\u09A5\u09BE" \u09A6\u09C7\u0996\u09BF\u09AF\u09BC\u09C7 \u09B6\u09C1\u09A7\u09C1\u09AE\u09BE\u09A4\u09CD\u09B0 \u099C\u09C1\u09A4\u09BE/\u09AE\u09CB\u099C\u09BE \u09AC\u09BE \u09B9\u09BE\u09A4\u09C7\u09B0 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fun_7", type: "dare", category: "funny", text: "\u09B8\u09CD\u09B2\u09CB-\u09AE\u09CB\u09B6\u09A8\u09C7 \u09B8\u09BF\u09A8\u09C7\u09AE\u09BE\u09B0 \u09A8\u09BE\u09AF\u09BC\u0995\u09C7\u09B0 \u09AE\u09A4\u09CB \u09E9 \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1 \u09B9\u09C7\u0981\u099F\u09C7 \u0986\u09B8\u09CB, \u09A4\u09BE\u09B0\u09AA\u09B0 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fun_8", type: "dare", category: "funny", text: '\u09B0\u09CB\u09AC\u099F\u09C7\u09B0 \u0997\u09B2\u09BE\u09AF\u09BC \u0995\u09A5\u09BE \u09AC\u09B2\u09C7 \u09B8\u09AC\u09BE\u0987\u0995\u09C7 "\u09B6\u09C1\u09AD \u09B0\u09BE\u09A4\u09CD\u09B0\u09BF" \u09AC\u09BE "\u09B9\u09CD\u09AF\u09BE\u09B2\u09CB" \u099C\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fun_9", type: "dare", category: "funny", text: "\u09A8\u09BF\u099C\u09C7\u09B0 \u09A8\u09BE\u09AE \u0989\u09B2\u09CD\u099F\u09CB \u0995\u09B0\u09C7 \u09AC\u09BE\u09A8\u09BE\u09A8 \u0995\u09B0\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F\u09C7 \u09B6\u09CB\u09A8\u09BE\u0993\u0964" },
+  { id: "d_fun_10", type: "dare", category: "funny", text: "\u09AB\u09BE\u09A8\u09BF \u0995\u09CD\u09AF\u09BE\u09AA\u09B6\u09A8\u09B8\u09B9 \u09B0\u09C1\u09AE\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u099C\u09BF\u09A8\u09BF\u09B8\u09C7\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fun_11", type: "dare", category: "funny", text: "\u098F\u0995\u099F\u09BF \u09AD\u09BE\u0999\u09BE \u099F\u09BF\u09AD\u09BF \u09AC\u09BE \u09AB\u09CD\u09AF\u09BE\u09A8\u0995\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7 \u0987\u09AE\u09CB\u09B6\u09A8\u09BE\u09B2 \u09AC\u09BF\u09A6\u09BE\u09AF\u09BC\u09C0 \u09AD\u09BE\u09B7\u09A3 \u09A6\u09BE\u0993 (\u09AD\u09AF\u09BC\u09C7\u09B8 \u09AC\u09BE \u099A\u09CD\u09AF\u09BE\u099F\u09C7)!" },
+  { id: "d_fun_12", type: "dare", category: "funny", text: '\u098F\u0995 \u09A8\u09BF\u0983\u09B6\u09CD\u09AC\u09BE\u09B8\u09C7 "\u09AA\u09BE\u0996\u09BF \u09AA\u09BE\u0995\u09BE \u09AA\u09C7\u0981\u09AA\u09C7 \u0996\u09BE\u09AF\u09BC" \u09EB \u09AC\u09BE\u09B0 \u09A6\u09CD\u09B0\u09C1\u09A4 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fun_13", type: "dare", category: "funny", text: '\u0985\u09AA\u09C7\u09B0\u09BE \u0997\u09BE\u09AF\u09BC\u0995\u09C7\u09B0 \u09AE\u09A4\u09CB \u09B8\u09C1\u09B0 \u0995\u09B0\u09C7 "\u0986\u09AE\u09BE\u09B0 \u099A\u09BE\u09AF\u09BC\u09C7\u09B0 \u09AA\u09BE\u09A4\u09BE \u09B6\u09C7\u09B7" \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993!' },
+  { id: "d_fun_14", type: "dare", category: "funny", text: "\u098F\u0995\u099F\u09BE \u0986\u09B2\u09C1 \u09AC\u09BE \u09AA\u09C7\u0981\u09AF\u09BC\u09BE\u099C\u0995\u09C7 \u09A8\u09BF\u09AF\u09BC\u09C7 \u09B8\u09C7\u09B2\u09BF\u09AC\u09CD\u09B0\u09BF\u099F\u09BF \u09AB\u099F\u09CB\u0997\u09CD\u09B0\u09BE\u09AB\u09BF\u09B0 \u09AE\u09A4\u09CB \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993 (\u09A8\u09BE \u09A5\u09BE\u0995\u09B2\u09C7 \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u09B8\u09AC\u099C\u09BF/\u09AB\u09B2)\u0964" },
+  { id: "d_fun_15", type: "dare", category: "funny", text: "\u0996\u09C7\u09B2\u09A8\u09BE \u09AC\u09BE \u09AC\u09BE\u09B2\u09BF\u09B6\u0995\u09C7 \u0987\u09A8\u09CD\u099F\u09BE\u09B0\u09AD\u09BF\u0989 \u09A8\u09BF\u09AF\u09BC\u09C7 \u09A4\u09BE\u09B0 \u09B9\u09AF\u09BC\u09C7 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u0989\u09A4\u09CD\u09A4\u09B0 \u09A6\u09BE\u0993 (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)!" },
+  { id: "d_fun_16", type: "dare", category: "funny", text: "\u09AC\u09BE\u0981 \u09B9\u09BE\u09A4 \u09A6\u09BF\u09AF\u09BC\u09C7 \u0995\u09CB\u09A8\u09CB \u098F\u0995\u099F\u09BE \u09AA\u09CD\u09B0\u09BE\u09A3\u09C0 (\u09AC\u09BF\u09A1\u09BC\u09BE\u09B2/\u09AE\u09BE\u099B) \u0986\u0981\u0995\u09CB \u0986\u09B0 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fun_17", type: "dare", category: "funny", text: "\u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u098F\u09AE\u09A8 \u098F\u0995\u099F\u09BE \u09AC\u09BE\u0995\u09CD\u09AF \u09B2\u09C7\u0996\u09CB \u09AF\u09BE\u09A4\u09C7 \u0995\u09CB\u09A8\u09CB \u09B8\u09CD\u09AA\u09C7\u09B8 \u09A8\u09C7\u0987, \u0986\u09B0 \u09B8\u09AC\u09BE\u0987\u0995\u09C7 \u09AA\u09A1\u09BC\u09A4\u09C7 \u09AC\u09B2\u09CB!" },
+  { id: "d_fun_18", type: "dare", category: "funny", text: "\u09A1\u09CD\u09B0\u09BE\u0997\u09A8 \u09AC\u09BE \u09A6\u09BE\u09A8\u09AC\u09C7\u09B0 \u0997\u09B2\u09BE\u09AF\u09BC \u09B9\u09C7\u0981\u0995\u09C7 \u09A8\u09BF\u099C\u09C7\u09B0 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u0996\u09BE\u09AC\u09BE\u09B0\u09C7\u09B0 \u09A8\u09BE\u09AE \u09AC\u09B2\u09CB (\u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F\u09C7)!" },
+  { id: "d_fun_19", type: "dare", category: "funny", text: "\u09AC\u09BE\u09B8\u09BE\u09B0 \u099D\u09BE\u09A1\u09BC\u09C1, \u099A\u09BF\u09B0\u09C1\u09A8\u09BF \u09AC\u09BE \u09B0\u09BF\u09AE\u09CB\u099F\u09C7\u09B0 \u099C\u09A8\u09CD\u09AF \u098F\u0995\u099F\u09BE \u09A1\u09C7\u099F\u09BF\u0982 \u09AA\u09CD\u09B0\u09CB\u09AB\u09BE\u0987\u09B2 \u09AC\u09BE\u09AF\u09BC\u09CB \u09B2\u09C7\u0996\u09CB \u099A\u09CD\u09AF\u09BE\u099F\u09C7\u0964" },
+  { id: "d_fun_20", type: "dare", category: "funny", text: "\u09A8\u09BE\u0995 \u099A\u09C7\u09AA\u09C7 \u09A7\u09B0\u09C7 \u098F\u0995\u099F\u09BE \u09A6\u09BE\u09B0\u09C1\u09A3 \u09AC\u09BE\u0982\u09B2\u09BE \u0997\u09BE\u09A8 \u0997\u09C7\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u0993!" },
+  { id: "d_fun_21", type: "dare", category: "funny", text: "\u0995\u09CB\u09A8\u09CB \u098F\u0995 \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u09AE\u099C\u09BE\u09B0 \u0995\u09CC\u09A4\u09C1\u0995 \u098F\u0995\u09A6\u09AE \u09B8\u09BF\u09B0\u09BF\u09AF\u09BC\u09BE\u09B8 \u09AD\u0999\u09CD\u0997\u09BF\u09A4\u09C7 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fun_22", type: "dare", category: "funny", text: '\u0998\u09B0\u09C7\u09B0 \u09B8\u09CD\u09B2\u09BF\u09AA\u09BE\u09B0/\u099A\u09AA\u09CD\u09AA\u09B2\u0995\u09C7 \u0989\u09B2\u09CD\u099F\u09CB \u0995\u09B0\u09C7 \u09B8\u09BE\u099C\u09BF\u09AF\u09BC\u09C7 \u098F\u0995\u099F\u09BF "\u09AE\u09BF\u0989\u099C\u09BF\u09AF\u09BC\u09BE\u09AE \u0986\u09B0\u09CD\u099F" \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fun_23", type: "dare", category: "funny", text: "\u0987\u0982\u09B0\u09C7\u099C\u09BF \u0985\u0995\u09CD\u09B7\u09B0\u0997\u09C1\u09B2\u09CB \u0989\u09B2\u09CD\u099F\u09CB \u09A6\u09BF\u0995 (Z \u09A5\u09C7\u0995\u09C7 A) \u09A5\u09C7\u0995\u09C7 \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F \u09AA\u09BE\u09A0\u09BE\u09A8\u09CB\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09CB!" },
+  { id: "d_fun_24", type: "dare", category: "funny", text: "\u09B0\u09C1\u09AE\u09C7\u09B0 \u09AE\u09A7\u09CD\u09AF\u09C7 \u09A6\u09BE\u0981\u09A1\u09BC\u09BF\u09AF\u09BC\u09C7 \u09B8\u09C1\u09AA\u09BE\u09B0\u09AE\u09CD\u09AF\u09BE\u09A8\u09C7\u09B0 \u09AE\u09A4\u09CB \u09EB \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1 \u09AA\u09CB\u099C \u09A6\u09BE\u0993, \u09A4\u09BE\u09B0\u09AA\u09B0 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fun_25", type: "dare", category: "funny", text: "\u098F\u0995\u099F\u09BF \u0998\u09A1\u09BC\u09BF \u09AC\u09BE \u0995\u09CD\u09AF\u09BE\u09B2\u09C7\u09A8\u09CD\u09A1\u09BE\u09B0\u0995\u09C7 \u09AC\u0995\u09BE \u09A6\u09BE\u0993 \u2014 \u0995\u09C7\u09A8 \u09B8\u09AA\u09CD\u09A4\u09BE\u09B9\u09BE\u09A8\u09CD\u09A4 \u098F\u09A4 \u09A4\u09BE\u09A1\u09BC\u09BE\u09A4\u09BE\u09A1\u09BC\u09BF \u09B6\u09C7\u09B7 \u09B9\u09AF\u09BC (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)\u0964" },
+  { id: "d_fun_26", type: "dare", category: "funny", text: "\u0995\u09B2\u09CD\u09AA\u09A8\u09BE\u09B0 \u098F\u0995\u099F\u09BF \u09AA\u09BF\u099C\u09CD\u099C\u09BE \u0985\u09B0\u09CD\u09A1\u09BE\u09B0 \u0995\u09B0\u09BE\u09B0 \u09AD\u09BE\u09A8 \u0995\u09B0\u09CB \u09AF\u09C7\u0996\u09BE\u09A8\u09C7 \u09B8\u09AC \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u099F\u09AA\u09BF\u0982 \u09A5\u09BE\u0995\u09AC\u09C7 (\u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F\u09C7)!" },
+  { id: "d_fun_27", type: "dare", category: "funny", text: '\u0995\u09BE\u0997\u099C\u09C7 \u09B6\u09C1\u09A7\u09C1 \u0997\u09CB\u09B2, \u09A4\u09CD\u09B0\u09BF\u09AD\u09C1\u099C \u0993 \u09A6\u09BE\u0997 \u09A6\u09BF\u09AF\u09BC\u09C7 \u098F\u0995\u099F\u09BE "\u09AE\u09A1\u09BE\u09B0\u09CD\u09A8 \u0986\u09B0\u09CD\u099F" \u09AC\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u09EB \u09B2\u09BE\u0996 \u099F\u09BE\u0995\u09BE \u09A6\u09BE\u09AE \u09B2\u09BF\u0996\u09C7 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fun_28", type: "dare", category: "funny", text: '\u09B8\u09BF\u09A8\u09C7\u09AE\u09BE\u09B0 \u09A7\u09C0\u09B0 \u0997\u09A4\u09BF\u09B0 \u0995\u09AE\u09C7\u09A1\u09BF\u09AF\u09BC\u09BE\u09A8\u09C7\u09B0 \u09AE\u09A4\u09CB \u09B9\u09C7\u09B8\u09C7 "\u0986\u09AE\u09BF \u099C\u09BF\u09A4\u09AC\u0987" \u09AC\u09B2\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993!' },
+  { id: "d_fun_29", type: "dare", category: "funny", text: "\u09B9\u09BE\u09A4 \u09A8\u09BE \u09B2\u09BE\u0997\u09BF\u09AF\u09BC\u09C7 \u09B6\u09C1\u09A7\u09C1 \u09AE\u09C1\u0996\u09C7\u09B0 \u0986\u0993\u09AF\u09BC\u09BE\u099C \u09A6\u09BF\u09AF\u09BC\u09C7 \u098F\u0995\u099F\u09BF \u09AE\u09CB\u099F\u09B0\u09AC\u09BE\u0987\u0995 \u09AC\u09BE \u099F\u09CD\u09B0\u09C7\u09A8\u09C7\u09B0 \u09B6\u09AC\u09CD\u09A6 \u0995\u09B0\u09CB (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)\u0964" },
+  { id: "d_fun_30", type: "dare", category: "funny", text: "\u09A4\u09CB\u09AE\u09BE\u09B0 \u09AB\u09CB\u09A8\u09C7\u09B0 \u0995\u09AD\u09BE\u09B0 \u09AC\u09BE \u09AC\u09CD\u09AF\u09BE\u0995\u09B8\u09BE\u0987\u09A1 \u09A8\u09BF\u09AF\u09BC\u09C7 \u098F\u0995\u099F\u09BE \u09B9\u09BE\u0987-\u09AB\u09CD\u09AF\u09BE\u09B6\u09A8 \u0986\u09A8\u09AC\u0995\u09CD\u09B8\u09BF\u0982 \u09B0\u09BF\u09AD\u09BF\u0989 \u09B2\u09C7\u0996\u09CB \u099A\u09CD\u09AF\u09BE\u099F\u09C7\u0964" },
+  { id: "d_fun_31", type: "dare", category: "funny", text: '\u09B9\u09BE\u0981\u09B8\u09C7\u09B0 \u09AE\u09A4\u09CB "\u09AA\u09CD\u09AF\u09BE\u0995 \u09AA\u09CD\u09AF\u09BE\u0995" \u0995\u09B0\u09C7 \u09E9 \u09AC\u09BE\u09B0 \u09A1\u09C7\u0995\u09C7 \u09A4\u09BE\u09B0\u09AA\u09B0 \u09AC\u09B2\u09CB "\u0986\u09AE\u09BF \u098F\u0995\u09A6\u09AE \u09B8\u09BF\u09B0\u09BF\u09AF\u09BC\u09BE\u09B8" (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)!' },
+  { id: "d_fun_32", type: "dare", category: "funny", text: '\u09B0\u09C1\u09AE\u09C7\u09B0 \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u09E8\u099F\u09BF \u09AC\u09C7\u09AE\u09BE\u09A8\u09BE\u09A8 \u099C\u09BF\u09A8\u09BF\u09B8 \u098F\u0995\u09B8\u09BE\u09A5\u09C7 \u09B0\u09C7\u0996\u09C7 "\u09A8\u09A4\u09C1\u09A8 \u0986\u09AC\u09BF\u09B7\u09CD\u0995\u09BE\u09B0" \u0995\u09CD\u09AF\u09BE\u09AA\u09B6\u09A8\u09B8\u09B9 \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964' },
+  { id: "d_fun_33", type: "dare", category: "funny", text: "\u099C\u09BF\u09B9\u09CD\u09AC\u09BE \u09A6\u09BF\u09AF\u09BC\u09C7 \u09A4\u09BE\u09B2\u09C1\u09A4\u09C7 \u099F\u09BF\u0995-\u099F\u09BF\u0995 \u0995\u09B0\u09C7 \u09E7\u09E6 \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1\u09C7\u09B0 \u098F\u0995\u099F\u09BF \u09AE\u099C\u09BE\u09B0 \u09AC\u09BF\u099F\u09AC\u0995\u09CD\u09B8 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fun_34", type: "dare", category: "funny", text: "\u09AF\u09A6\u09BF \u09A4\u09C1\u09AE\u09BF \u098F\u0995\u099F\u09BE \u09AE\u09B6\u09BE \u09B9\u09A4\u09C7, \u09A4\u09BE \u09B9\u09B2\u09C7 \u09AE\u09BE\u09A8\u09C1\u09B7\u09C7\u09B0 \u0995\u09BE\u09A8\u09C7\u09B0 \u0995\u09BE\u099B\u09C7 \u0995\u09C0 \u09AC\u09B2\u09A4\u09C7 \u2014 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09A8\u09CB\u099F\u09C7 \u09B6\u09CB\u09A8\u09BE\u0993!" },
+  { id: "d_fun_35", type: "dare", category: "funny", text: '\u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u0989\u09B2\u09CD\u099F\u09CB \u0995\u09B0\u09C7 "\u0986\u09AE\u09BF \u098F\u0987 \u0997\u09C7\u09AE\u09C7\u09B0 \u09B0\u09BE\u099C\u09BE/\u09B0\u09BE\u09A8\u09BF" \u09B2\u09BF\u0996\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993!' },
+  { id: "d_fun_36", type: "dare", category: "funny", text: "\u09B0\u09BF\u09AE\u09CB\u099F \u09AC\u09BE \u09AC\u09CB\u09A4\u09B2\u0995\u09C7 \u09AE\u09BE\u0987\u0995 \u09AC\u09BE\u09A8\u09BF\u09AF\u09BC\u09C7 \u098F\u0995\u099F\u09BF \u09AC\u09BE\u0982\u09B2\u09BE \u099F\u0995\u09B6\u09CB\u09B0 \u0989\u09AA\u09B8\u09CD\u09A5\u09BE\u09AA\u0995\u09C7\u09B0 \u09AE\u09A4\u09CB \u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u0995\u09B0\u09CB (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)\u0964" },
+  { id: "d_fun_37", type: "dare", category: "funny", text: "\u098F\u0995\u099F\u09BE \u09B8\u09CD\u09AF\u09BE\u09A8\u09CD\u09A1\u09C7\u09B2 \u09AC\u09BE \u099C\u09C1\u09A4\u09BE\u0995\u09C7 \u09AE\u09BE\u09A5\u09BE\u09AF\u09BC \u09B0\u09BE\u0996\u09BE\u09B0 \u09AD\u09BE\u09A8 \u09A8\u09BE \u0995\u09B0\u09C7, \u09B6\u09C1\u09A7\u09C1 \u09A4\u09BE\u09B0 \u09AA\u09BE\u09B6 \u09A5\u09C7\u0995\u09C7 \u098F\u0995\u099F\u09BF \u09A8\u09BE\u099F\u0995\u09C0\u09AF\u09BC \u099B\u09AC\u09BF \u09AA\u09BE\u09A0\u09BE\u0993\u0964" },
+  { id: "d_fun_38", type: "dare", category: "funny", text: '\u0996\u09C1\u09AC \u09A6\u09CD\u09B0\u09C1\u09A4 \u0997\u09B2\u09BE\u09AF\u09BC \u098F\u0995\u099F\u09BF \u09AC\u09CD\u09B0\u09C7\u0995\u09BF\u0982 \u09A8\u09BF\u0989\u099C \u09AA\u09A1\u09BC\u09CB: "\u0985\u09AC\u09BF\u09B6\u09CD\u09AC\u09BE\u09B8\u09CD\u09AF! \u098F\u0995\u099C\u09A8 \u09AA\u09CD\u09B2\u09C7\u09AF\u09BC\u09BE\u09B0 \u098F\u0987\u09AE\u09BE\u09A4\u09CD\u09B0 Dare \u099C\u09BF\u09A4\u09C7 \u09A8\u09BF\u09B2\u09C7\u09A8!" (\u09AD\u09AF\u09BC\u09C7\u09B8\u09C7)\u0964' },
+  { id: "d_fun_39", type: "dare", category: "funny", text: "\u0986\u0997\u09BE\u09AE\u09C0 \u09B0\u09BE\u0989\u09A8\u09CD\u09A1\u09C7 \u099A\u09CD\u09AF\u09BE\u099F\u09C7 \u09AF\u09C7\u0995\u09CB\u09A8\u09CB \u09E8\u099F\u09BF \u0985\u09A6\u09CD\u09AD\u09C1\u09A4 \u0987\u09AE\u09CB\u099C\u09BF \u09AA\u09CD\u09B0\u09A4\u09CD\u09AF\u09C7\u0995 \u09AE\u09C7\u09B8\u09C7\u099C\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u099C\u09C1\u09A1\u09BC\u09C7 \u09A6\u09BE\u0993!" },
+  { id: "d_fun_40", type: "dare", category: "funny", text: "\u09AA\u09BE\u09AF\u09BC\u09C7 \u09A8\u09BE \u09B9\u09C7\u0981\u099F\u09C7 \u099A\u09C7\u09AF\u09BC\u09BE\u09B0\u09C7 \u09AC\u09B8\u09C7\u0987 \u09EB \u09B8\u09C7\u0995\u09C7\u09A8\u09CD\u09A1 \u0995\u09BE\u09B2\u09CD\u09AA\u09A8\u09BF\u0995 \u09B8\u09BE\u0981\u09A4\u09BE\u09B0 \u0995\u09BE\u099F\u09CB, \u09A4\u09BE\u09B0\u09AA\u09B0 Done \u099A\u09BE\u09AA\u09CB\u0964" },
+  { id: "d_fun_41", type: "dare", category: "funny", text: "\u098F\u0995\u099F\u09BF \u09AC\u09BE\u099A\u09CD\u099A\u09BE\u09A6\u09C7\u09B0 \u0995\u09BE\u09B0\u09CD\u099F\u09C1\u09A8 \u09AD\u09AF\u09BC\u09C7\u09B8\u09C7 \u09A8\u09BF\u099C\u09C7\u09B0 \u09AA\u09CD\u09B0\u09BF\u09AF\u09BC \u09B8\u09AC\u099C\u09BF\u09B0 \u09A8\u09BE\u09AE \u09AC\u09B2\u09CB!" },
+  { id: "d_fun_42", type: "dare", category: "funny", text: "\u099A\u09CB\u0996 \u09AC\u09A8\u09CD\u09A7 \u0995\u09B0\u09C7 \u09A8\u09BF\u099C\u09C7\u09B0 \u09A8\u09BE\u09AE \u0995\u09BE\u0997\u099C\u09C7 \u09B8\u0987 \u0995\u09B0\u09CB \u0986\u09B0 \u099B\u09AC\u09BF \u09A4\u09C1\u09B2\u09C7 \u09AA\u09BE\u09A0\u09BE\u0993 \u2014 \u09A6\u09C7\u0996\u09BF \u0995\u09C7\u09AE\u09A8 \u09B9\u09AF\u09BC!" },
+  { id: "d_fun_43", type: "dare", category: "funny", text: "\u09B0\u09C1\u09AE\u09C7\u09B0 \u09B8\u09AC\u099A\u09C7\u09AF\u09BC\u09C7 \u09AC\u09CB\u09B0\u09BF\u0982 \u099C\u09BF\u09A8\u09BF\u09B8\u099F\u09BE\u09B0 \u098F\u0995\u099F\u09BE \u09B8\u09C1\u09AA\u09BE\u09B0 \u098F\u0995\u09CD\u09B8\u09BE\u0987\u099F\u09C7\u09A1 \u09B0\u09BF\u09AD\u09BF\u0989 \u09A6\u09BF\u09AF\u09BC\u09C7 \u09AD\u09AF\u09BC\u09C7\u09B8 \u09AA\u09BE\u09A0\u09BE\u0993!" }
 ];
 
 // server/games/truthOrDare.ts
-var VALID_CATEGORIES = ["all", "funny", "friendship", "challenge", "personal", "extreme"];
-var VALID_PROMPT_CATEGORIES = ["funny", "friendship", "challenge", "personal", "extreme"];
+var VALID_CATEGORIES = ["friends", "family", "funny"];
 var VALID_CHOICES2 = ["truth", "dare"];
-var VALID_OUTCOMES = ["completed", "skipped", "passed"];
-var SPIN_DURATION_MS = 4200;
-var TURN_RESULT_MS = 2200;
+var SPIN_DURATION_MS = 3800;
+var CHOOSE_TIMER_MS = 3e4;
+var RESPOND_TIMER_MS = 6e4;
+var VOTE_TIMER_MS = 3e4;
+var TURN_RESULT_MS = 3e3;
+var MAX_SKIPS_PER_PLAYER = 2;
+var MAX_MEDIA_DATA_URL_LEN = 7e5;
+var ALLOWED_IMAGE_PREFIXES = [
+  "data:image/jpeg;base64,",
+  "data:image/jpg;base64,",
+  "data:image/png;base64,",
+  "data:image/webp;base64,"
+];
+var ALLOWED_AUDIO_PREFIXES = [
+  "data:audio/webm;base64,",
+  "data:audio/webm;codecs=opus;base64,",
+  "data:audio/mp4;base64,",
+  "data:audio/ogg;base64,",
+  "data:audio/ogg;codecs=opus;base64,",
+  "data:audio/mpeg;base64,",
+  "data:audio/wav;base64,"
+];
 function isBotId(id) {
   return id.startsWith("__miniverse_practice_ai");
 }
+function isValidMediaUrl(url, kind) {
+  if (typeof url !== "string" || url.length < 32 || url.length > MAX_MEDIA_DATA_URL_LEN) {
+    return false;
+  }
+  const prefixes = kind === "photo" ? ALLOWED_IMAGE_PREFIXES : ALLOWED_AUDIO_PREFIXES;
+  return prefixes.some((p) => url.startsWith(p));
+}
 function createTruthOrDareSession(ctx) {
   const playerIds = [...ctx.players];
-  const hostId = ctx.hostId || playerIds[0];
-  const maxTurns = Math.min(16, Math.max(6, playerIds.length * 2 + 2));
+  let hostId = ctx.hostId || playerIds[0];
+  const maxTurns = Math.min(18, Math.max(6, playerIds.length * 3));
   const playerStats = {};
   for (const pid of playerIds) {
-    playerStats[pid] = { score: 0, truths: 0, dares: 0, skipped: 0, passed: 0, turns: 0 };
+    playerStats[pid] = {
+      score: 0,
+      truths: 0,
+      dares: 0,
+      skipped: 0,
+      failed: 0,
+      skipsLeft: MAX_SKIPS_PER_PLAYER,
+      turns: 0
+    };
   }
   let phase = "idle";
   let turn = 1;
-  let spinnerPlayerId = playerIds[0];
+  let spinnerPlayerId = playerIds.find((id) => !isBotId(id)) ?? playerIds[0];
   let selectedPlayerId = null;
   let spinAngle = 0;
   let spinNonce = 0;
-  let selectedCategory = "all";
+  let selectedCategory = VALID_CATEGORIES.includes(ctx.initialCategory) ? ctx.initialCategory : "funny";
   let selectedChoice = null;
   let currentPrompt = null;
+  let currentSubmission = null;
+  let votes = {};
   let lastOutcome = null;
   let lastPoints = 0;
+  let lastVoteSummary = null;
   let phaseEndsAt = 0;
   let winnerId = null;
   let isDraw = false;
@@ -1325,6 +1823,7 @@ function createTruthOrDareSession(ctx) {
   const customPrompts = [];
   const usedPromptIds = /* @__PURE__ */ new Set();
   const history = [];
+  const chatMessages = [];
   const lastPickedQueue = [];
   let timer = null;
   let botTimer = null;
@@ -1342,11 +1841,33 @@ function createTruthOrDareSession(ctx) {
   const getPlayerName = (pid) => {
     return ctx.playerNames?.[pid] || "Player";
   };
+  const pushChat = (msg) => {
+    chatMessages.push({
+      ...msg,
+      id: crypto2.randomUUID(),
+      createdAt: Date.now()
+    });
+    if (chatMessages.length > 40) {
+      chatMessages.splice(0, chatMessages.length - 40);
+    }
+  };
+  const getActiveConnectedPlayers = () => {
+    if (ctx.getConnectedIds) {
+      const live = ctx.getConnectedIds().filter((id) => playerIds.includes(id));
+      if (live.length > 0) return live;
+    }
+    return playerIds;
+  };
+  const getEligibleVoters = () => {
+    const connected = getActiveConnectedPlayers();
+    return connected.filter((id) => id !== selectedPlayerId);
+  };
   const getState = () => ({
     gameId: "truth-or-dare",
     phase,
     turn,
     maxTurns,
+    hostId,
     selectedPlayerId,
     spinnerPlayerId,
     spinAngle,
@@ -1354,19 +1875,24 @@ function createTruthOrDareSession(ctx) {
     selectedCategory,
     selectedChoice,
     currentPrompt,
+    currentSubmission,
+    votes: { ...votes },
     lastOutcome,
     lastPoints,
+    lastVoteSummary: lastVoteSummary ? { ...lastVoteSummary } : null,
     playerStats: Object.fromEntries(
       Object.entries(playerStats).map(([k, v]) => [k, { ...v }])
     ),
     customPromptsCount: customPrompts.length,
     customPrompts: customPrompts.slice(-20),
+    chatMessages: chatMessages.slice(-25),
     history: history.slice(0, 12),
     winnerId,
     isDraw,
     xpEarned: { ...xpEarned },
     serverTime: Date.now(),
-    phaseEndsAt
+    phaseEndsAt,
+    maxSkipsPerPlayer: MAX_SKIPS_PER_PLAYER
   });
   const broadcast = () => {
     if (destroyed) return;
@@ -1390,7 +1916,7 @@ function createTruthOrDareSession(ctx) {
       ...TOD_PROMPT_BANK.map((p) => ({ ...p, isCustom: false }))
     ];
     let filtered = allPool.filter(
-      (p) => p.type === choice && (selectedCategory === "all" || p.category === selectedCategory)
+      (p) => p.type === choice && p.category === selectedCategory
     );
     if (filtered.length === 0) {
       filtered = allPool.filter((p) => p.type === choice);
@@ -1423,58 +1949,183 @@ function createTruthOrDareSession(ctx) {
       scores,
       winnerId,
       isDraw,
-      modeLabel: `${playerIds.length} Players \xB7 Party`
+      modeLabel: `${playerIds.length} Players \xB7 ${selectedCategory}`
     });
     xpEarned = res.xpEarned;
     broadcast();
   };
-  const scheduleBotIfNeeded = () => {
+  const advanceToNextTurn = () => {
+    if (destroyed) return;
+    if (turn >= maxTurns) {
+      finishMatch();
+      return;
+    }
+    turn += 1;
+    const connected = getActiveConnectedPlayers();
+    const prevIdx = selectedPlayerId ? playerIds.indexOf(selectedPlayerId) : 0;
+    let nextSpinner = playerIds[(prevIdx + 1) % playerIds.length];
+    if (!connected.includes(nextSpinner) || isBotId(nextSpinner)) {
+      nextSpinner = connected.find((id) => !isBotId(id)) ?? hostId;
+    }
+    spinnerPlayerId = nextSpinner;
+    selectedPlayerId = null;
+    selectedChoice = null;
+    currentPrompt = null;
+    currentSubmission = null;
+    votes = {};
+    lastOutcome = null;
+    lastPoints = 0;
+    lastVoteSummary = null;
+    phase = "idle";
+    phaseEndsAt = 0;
+    broadcast();
+  };
+  const finalizeRound = (outcome, passCount = 0, failCount = 0) => {
+    if (destroyed || phase === "turn_result" || phase === "finished") return;
+    clearTimers();
+    const pid = selectedPlayerId;
+    const totalVotes = passCount + failCount;
+    const passPct = outcome === "skipped" || outcome === "timeout" ? 0 : totalVotes > 0 ? Math.round(passCount / totalVotes * 100) : 100;
+    let pts = 0;
+    if (pid && playerStats[pid]) {
+      const stats = playerStats[pid];
+      stats.turns += 1;
+      if (outcome === "skipped") {
+        pts = -25;
+        stats.score += pts;
+        stats.skipped += 1;
+      } else if (outcome === "timeout") {
+        pts = 0;
+        stats.failed += 1;
+      } else {
+        const maxPts = selectedChoice === "dare" ? 20 : 10;
+        pts = Math.round(maxPts * (passPct / 100));
+        stats.score += pts;
+        if (outcome === "passed") {
+          if (selectedChoice === "dare") stats.dares += 1;
+          else stats.truths += 1;
+        } else {
+          stats.failed += 1;
+        }
+      }
+    }
+    lastOutcome = outcome;
+    lastPoints = pts;
+    lastVoteSummary = { pass: passCount, fail: failCount, passPct };
+    if (pid && selectedChoice && currentPrompt) {
+      history.unshift({
+        turn,
+        playerId: pid,
+        playerName: getPlayerName(pid),
+        choice: selectedChoice,
+        category: currentPrompt.category,
+        promptText: currentPrompt.text,
+        outcome,
+        points: pts,
+        passVotes: passCount,
+        failVotes: failCount,
+        passPct
+      });
+      if (history.length > 25) history.length = 25;
+    }
+    phase = "turn_result";
+    phaseEndsAt = Date.now() + TURN_RESULT_MS;
+    broadcast();
+    timer = setTimeout(advanceToNextTurn, TURN_RESULT_MS);
+  };
+  const tallyVotesAndFinish = () => {
+    let passCount = 0;
+    let failCount = 0;
+    for (const v of Object.values(votes)) {
+      if (v === "pass") passCount += 1;
+      else if (v === "fail") failCount += 1;
+    }
+    const outcome = failCount > passCount ? "failed" : "passed";
+    finalizeRound(outcome, passCount, failCount);
+  };
+  const scheduleBots = () => {
     if (!ctx.isPractice || destroyed) return;
     if (phase === "choose" && selectedPlayerId && isBotId(selectedPlayerId)) {
       botTimer = setTimeout(() => {
         if (destroyed || phase !== "choose" || !selectedPlayerId) return;
-        const pick = Math.random() < 0.5 ? "truth" : "dare";
-        handleChoose(selectedPlayerId, pick);
+        handleChoose(selectedPlayerId, Math.random() < 0.5 ? "truth" : "dare");
       }, 1500);
-    } else if (phase === "challenge" && selectedPlayerId && isBotId(selectedPlayerId)) {
+    } else if (phase === "respond" && selectedPlayerId && isBotId(selectedPlayerId)) {
       botTimer = setTimeout(() => {
-        if (destroyed || phase !== "challenge" || !selectedPlayerId) return;
-        const outcome = Math.random() < 0.8 ? "completed" : "skipped";
-        handleResolve(selectedPlayerId, outcome);
+        if (destroyed || phase !== "respond" || !selectedPlayerId) return;
+        if (selectedChoice === "truth") {
+          handleSubmit(selectedPlayerId, "text", "\u09B8\u09A4\u09CD\u09AF\u09BF \u09AC\u09B2\u09A4\u09C7 \u0986\u09AE\u09BF\u0993 \u09AE\u09BE\u099D\u09C7 \u09AE\u09BE\u099D\u09C7 \u098F\u099F\u09BE \u0995\u09B0\u09BF! \u{1F604}");
+        } else {
+          handleSubmit(selectedPlayerId, "done");
+        }
       }, 2400);
+    } else if (phase === "voting") {
+      const botVoters = playerIds.filter((id) => isBotId(id) && id !== selectedPlayerId && !votes[id]);
+      if (botVoters.length > 0) {
+        botTimer = setTimeout(() => {
+          if (destroyed || phase !== "voting") return;
+          for (const bid of botVoters) {
+            if (!votes[bid]) {
+              votes[bid] = Math.random() < 0.8 ? "pass" : "fail";
+            }
+          }
+          broadcast();
+          const eligible = getEligibleVoters();
+          if (eligible.every((id) => Boolean(votes[id]))) {
+            tallyVotesAndFinish();
+          }
+        }, 1600);
+      }
     }
+  };
+  const enterChoosePhase = (chosenId) => {
+    selectedPlayerId = chosenId;
+    selectedChoice = null;
+    currentPrompt = null;
+    currentSubmission = null;
+    votes = {};
+    phase = "choose";
+    phaseEndsAt = Date.now() + CHOOSE_TIMER_MS;
+    broadcast();
+    timer = setTimeout(() => {
+      if (destroyed || phase !== "choose" || !selectedPlayerId) return;
+      handleChoose(selectedPlayerId, Math.random() < 0.5 ? "truth" : "dare");
+    }, CHOOSE_TIMER_MS);
+    scheduleBots();
   };
   const performSpin = () => {
     if (destroyed || phase !== "idle") return;
     clearTimers();
-    const eligible = playerIds.length > 1 && lastPickedQueue.length > 0 ? playerIds.filter((id) => id !== lastPickedQueue[lastPickedQueue.length - 1]) : playerIds;
-    const pool = eligible.length > 0 ? eligible : playerIds;
+    const connected = getActiveConnectedPlayers();
+    const candidateBase = connected.length >= 2 ? connected : playerIds;
+    const eligible = candidateBase.length > 1 && lastPickedQueue.length > 0 ? candidateBase.filter((id) => id !== lastPickedQueue[lastPickedQueue.length - 1]) : candidateBase;
+    const pool = eligible.length > 0 ? eligible : candidateBase;
     const chosenId = pool[Math.floor(Math.random() * pool.length)];
     const chosenIndex = playerIds.indexOf(chosenId);
     lastPickedQueue.push(chosenId);
     if (lastPickedQueue.length > 3) lastPickedQueue.shift();
     const segAngle = 360 / playerIds.length;
-    const jitter = (Math.random() - 0.5) * (segAngle * 0.45);
-    const desiredMod = (360 - (chosenIndex * segAngle + segAngle / 2 + jitter) % 360 + 360) % 360;
+    const jitter = (Math.random() - 0.5) * Math.min(18, segAngle * 0.28);
+    const targetMod = ((chosenIndex * segAngle + jitter) % 360 + 360) % 360;
     const currentMod = (spinAngle % 360 + 360) % 360;
-    const delta = (desiredMod - currentMod + 360) % 360;
+    const delta = (targetMod - currentMod + 360) % 360;
     const extraSpins = 5 + Math.floor(Math.random() * 2);
     spinAngle = spinAngle + extraSpins * 360 + delta;
     spinNonce += 1;
     selectedPlayerId = chosenId;
     selectedChoice = null;
     currentPrompt = null;
+    currentSubmission = null;
+    votes = {};
     lastOutcome = null;
     lastPoints = 0;
+    lastVoteSummary = null;
     phase = "spinning";
     phaseEndsAt = Date.now() + SPIN_DURATION_MS;
     broadcast();
     timer = setTimeout(() => {
       if (destroyed) return;
-      phase = "choose";
-      phaseEndsAt = 0;
-      broadcast();
-      scheduleBotIfNeeded();
+      enterChoosePhase(chosenId);
     }, SPIN_DURATION_MS);
   };
   const handleChoose = (userId, choice) => {
@@ -1484,67 +2135,98 @@ function createTruthOrDareSession(ctx) {
     clearTimers();
     selectedChoice = choice;
     currentPrompt = pickPrompt(choice);
-    phase = "challenge";
-    phaseEndsAt = 0;
-    broadcast();
-    scheduleBotIfNeeded();
-  };
-  const handleResolve = (userId, outcome) => {
-    if (destroyed || phase !== "challenge") return;
-    if (userId !== selectedPlayerId && userId !== hostId) return;
-    if (!VALID_OUTCOMES.includes(outcome) || !selectedPlayerId || !selectedChoice || !currentPrompt) return;
-    clearTimers();
-    const stats = playerStats[selectedPlayerId];
-    let pts = 0;
-    if (stats) {
-      stats.turns += 1;
-      if (outcome === "completed") {
-        pts = selectedChoice === "dare" ? 25 : 15;
-        stats.score += pts;
-        if (selectedChoice === "dare") stats.dares += 1;
-        else stats.truths += 1;
-      } else if (outcome === "skipped") {
-        stats.skipped += 1;
-      } else {
-        stats.passed += 1;
-      }
-    }
-    lastOutcome = outcome;
-    lastPoints = pts;
-    history.unshift({
-      turn,
-      playerId: selectedPlayerId,
-      playerName: getPlayerName(selectedPlayerId),
-      choice: selectedChoice,
-      category: currentPrompt.category,
-      promptText: currentPrompt.text,
-      outcome,
-      points: pts
-    });
-    if (history.length > 25) history.length = 25;
-    phase = "turn_result";
-    phaseEndsAt = Date.now() + TURN_RESULT_MS;
+    currentSubmission = null;
+    votes = {};
+    phase = "respond";
+    phaseEndsAt = Date.now() + RESPOND_TIMER_MS;
     broadcast();
     timer = setTimeout(() => {
-      if (destroyed) return;
-      if (turn >= maxTurns) {
-        finishMatch();
-      } else {
-        turn += 1;
-        const prevIdx = playerIds.indexOf(selectedPlayerId);
-        spinnerPlayerId = playerIds[(prevIdx + 1) % playerIds.length];
-        if (isBotId(spinnerPlayerId)) {
-          const firstHuman = playerIds.find((id) => !isBotId(id));
-          if (firstHuman) spinnerPlayerId = firstHuman;
-        }
-        selectedPlayerId = null;
-        selectedChoice = null;
-        currentPrompt = null;
-        phase = "idle";
-        phaseEndsAt = 0;
-        broadcast();
+      if (destroyed || phase !== "respond") return;
+      pushChat({
+        userId: "system",
+        username: "MiniVerse",
+        text: `\u09B8\u09AE\u09AF\u09BC \u09B6\u09C7\u09B7! ${getPlayerName(selectedPlayerId)} \u098F\u0987 \u09B0\u09BE\u0989\u09A8\u09CD\u09A1\u09C7 \u0989\u09A4\u09CD\u09A4\u09B0 \u09A6\u09BF\u09A4\u09C7 \u09AA\u09BE\u09B0\u09C7\u09A8\u09A8\u09BF\u0964`,
+        kind: "system"
+      });
+      finalizeRound("timeout", 0, 0);
+    }, RESPOND_TIMER_MS);
+    scheduleBots();
+  };
+  const handleSubmit = (userId, answerType, rawText, rawMedia) => {
+    if (destroyed || phase !== "respond") return;
+    if (userId !== selectedPlayerId) return;
+    if (!selectedChoice) return;
+    let submission = null;
+    if (selectedChoice === "truth") {
+      const cleaned = typeof rawText === "string" ? rawText.trim().slice(0, 300) : "";
+      if (cleaned.length < 1) return;
+      submission = { type: "text", text: cleaned, submittedAt: Date.now() };
+      pushChat({
+        userId,
+        username: getPlayerName(userId),
+        text: cleaned,
+        kind: "truth_answer"
+      });
+    } else {
+      if (answerType === "photo") {
+        if (!isValidMediaUrl(rawMedia, "photo")) return;
+        submission = { type: "photo", mediaUrl: rawMedia, text: typeof rawText === "string" ? rawText.trim().slice(0, 120) : void 0, submittedAt: Date.now() };
+      } else if (answerType === "voice") {
+        if (!isValidMediaUrl(rawMedia, "voice")) return;
+        submission = { type: "voice", mediaUrl: rawMedia, submittedAt: Date.now() };
+      } else if (answerType === "done") {
+        submission = { type: "done", text: "Dare \u09B8\u09AE\u09CD\u09AA\u09A8\u09CD\u09A8 \u09B9\u09AF\u09BC\u09C7\u099B\u09C7!", submittedAt: Date.now() };
+      } else if (answerType === "text") {
+        const cleaned = typeof rawText === "string" ? rawText.trim().slice(0, 300) : "";
+        if (cleaned.length < 1) return;
+        submission = { type: "text", text: cleaned, submittedAt: Date.now() };
+        pushChat({
+          userId,
+          username: getPlayerName(userId),
+          text: cleaned,
+          kind: "truth_answer"
+        });
       }
-    }, TURN_RESULT_MS);
+    }
+    if (!submission) return;
+    clearTimers();
+    currentSubmission = submission;
+    votes = {};
+    phase = "voting";
+    phaseEndsAt = Date.now() + VOTE_TIMER_MS;
+    broadcast();
+    timer = setTimeout(() => {
+      if (destroyed || phase !== "voting") return;
+      tallyVotesAndFinish();
+    }, VOTE_TIMER_MS);
+    scheduleBots();
+  };
+  const handleVote = (userId, vote) => {
+    if (destroyed || phase !== "voting") return;
+    if (userId === selectedPlayerId) return;
+    if (vote !== "pass" && vote !== "fail") return;
+    votes[userId] = vote;
+    broadcast();
+    const eligible = getEligibleVoters();
+    if (eligible.length > 0 && eligible.every((id) => Boolean(votes[id]))) {
+      tallyVotesAndFinish();
+    }
+  };
+  const handleSkip = (userId) => {
+    if (destroyed || phase !== "choose" && phase !== "respond") return;
+    if (userId !== selectedPlayerId && userId !== hostId) return;
+    const stats = selectedPlayerId ? playerStats[selectedPlayerId] : null;
+    if (userId === selectedPlayerId && stats && stats.skipsLeft <= 0) return;
+    if (stats && userId === selectedPlayerId) {
+      stats.skipsLeft = Math.max(0, stats.skipsLeft - 1);
+    }
+    pushChat({
+      userId: "system",
+      username: "MiniVerse",
+      text: `${getPlayerName(selectedPlayerId)} \u098F\u0987 \u09AA\u09BE\u09B2\u09BE Skip \u0995\u09B0\u09C7\u099B\u09C7\u09A8\u0964`,
+      kind: "system"
+    });
+    finalizeRound("skipped", 0, 0);
   };
   const handleAction = (userId, action) => {
     if (destroyed) return;
@@ -1557,7 +2239,7 @@ function createTruthOrDareSession(ctx) {
         break;
       case "tod_set_category": {
         const cat = action.category;
-        if (typeof cat === "string" && VALID_CATEGORIES.includes(cat)) {
+        if (userId === hostId && typeof cat === "string" && VALID_CATEGORIES.includes(cat)) {
           selectedCategory = cat;
           broadcast();
         }
@@ -1569,9 +2251,30 @@ function createTruthOrDareSession(ctx) {
         }
         break;
       }
-      case "tod_resolve": {
-        if (typeof action.outcome === "string" && VALID_OUTCOMES.includes(action.outcome)) {
-          handleResolve(userId, action.outcome);
+      case "tod_submit": {
+        handleSubmit(
+          userId,
+          action.answerType,
+          typeof action.text === "string" ? action.text : void 0,
+          typeof action.mediaUrl === "string" ? action.mediaUrl : void 0
+        );
+        break;
+      }
+      case "tod_vote": {
+        if (action.vote === "pass" || action.vote === "fail") {
+          handleVote(userId, action.vote);
+        }
+        break;
+      }
+      case "tod_skip": {
+        handleSkip(userId);
+        break;
+      }
+      case "tod_chat": {
+        const txt = typeof action.text === "string" ? action.text.trim().slice(0, 220) : "";
+        if (txt.length > 0) {
+          pushChat({ userId, username: getPlayerName(userId), text: txt, kind: "chat" });
+          broadcast();
         }
         break;
       }
@@ -1579,7 +2282,7 @@ function createTruthOrDareSession(ctx) {
         const pType = action.promptType;
         const pCat = action.category;
         const rawText = typeof action.text === "string" ? action.text.trim().slice(0, 180) : "";
-        if (rawText.length >= 6 && typeof pType === "string" && VALID_CHOICES2.includes(pType) && typeof pCat === "string" && VALID_PROMPT_CATEGORIES.includes(pCat)) {
+        if (rawText.length >= 6 && typeof pType === "string" && VALID_CHOICES2.includes(pType) && typeof pCat === "string" && VALID_CATEGORIES.includes(pCat)) {
           if (customPrompts.length < 40) {
             customPrompts.push({
               id: `custom_${crypto2.randomUUID()}`,
@@ -1617,18 +2320,55 @@ function createTruthOrDareSession(ctx) {
       phase = "idle";
       turn = 1;
       spinnerPlayerId = playerIds.find((id) => !isBotId(id)) ?? playerIds[0];
+      pushChat({
+        userId: "system",
+        username: "MiniVerse",
+        text: `\u0997\u09C7\u09AE \u09B6\u09C1\u09B0\u09C1 \u09B9\u09AF\u09BC\u09C7\u099B\u09C7! \u0995\u09CD\u09AF\u09BE\u099F\u09BE\u0997\u09B0\u09BF: ${selectedCategory.toUpperCase()}`,
+        kind: "system"
+      });
       broadcast();
     },
     handleAction,
     getStateFor() {
       return getState();
     },
+    setHostId(newHostId) {
+      hostId = newHostId;
+      pushChat({
+        userId: "system",
+        username: "MiniVerse",
+        text: `${getPlayerName(newHostId)} \u098F\u0996\u09A8 \u09A8\u09A4\u09C1\u09A8 \u09B9\u09CB\u09B8\u09CD\u099F!`,
+        kind: "system"
+      });
+      broadcast();
+    },
+    handlePlayerLeft(leftUserId) {
+      if (destroyed || phase === "finished") return;
+      if (selectedPlayerId === leftUserId && (phase === "choose" || phase === "respond" || phase === "voting")) {
+        pushChat({
+          userId: "system",
+          username: "MiniVerse",
+          text: `${getPlayerName(leftUserId)} \u09B0\u09C1\u09AE \u099B\u09C7\u09A1\u09BC\u09C7\u099B\u09C7\u09A8 \u2014 \u09AA\u09B0\u09C7\u09B0 \u09B0\u09BE\u0989\u09A8\u09CD\u09A1\u09C7 \u09AF\u09BE\u0993\u09AF\u09BC\u09BE \u09B9\u099A\u09CD\u099B\u09C7\u0964`,
+          kind: "system"
+        });
+        finalizeRound("skipped", 0, 0);
+      } else if (phase === "voting") {
+        const eligible = getEligibleVoters();
+        if (eligible.length > 0 && eligible.every((id) => Boolean(votes[id]))) {
+          tallyVotesAndFinish();
+        }
+      } else if (phase === "idle" && spinnerPlayerId === leftUserId) {
+        const connected = getActiveConnectedPlayers();
+        spinnerPlayerId = connected.find((id) => !isBotId(id)) ?? hostId;
+        broadcast();
+      }
+    },
     forfeit(_disconnectedUserId) {
       return {
         scores: computeScores(),
         winnerId,
         isDraw,
-        modeLabel: `${playerIds.length} Players \xB7 Party`
+        modeLabel: `${playerIds.length} Players \xB7 ${selectedCategory}`
       };
     },
     destroy() {
@@ -1649,7 +2389,8 @@ function isValidGameId(value) {
 }
 
 // server/multiplayer.ts
-var DISCONNECT_GRACE_MS = 15e3;
+var VALID_TOD_CATEGORIES = ["friends", "family", "funny"];
+var DISCONNECT_GRACE_MS = 3e4;
 var ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 function generateRoomCode(existing) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -1695,7 +2436,7 @@ var MultiplayerHub = class {
       }
       return { status: "online", activeGame: null };
     };
-    this.wss = new WebSocketServer({ server: httpServer, path: "/ws" });
+    this.wss = new WebSocketServer({ server: httpServer, path: "/ws", maxPayload: 1024 * 1024 });
     this.wss.on("connection", (ws, req) => this.handleConnection(ws, req.headers.cookie));
     setInterval(() => {
       for (const ticket of this.queue.values()) {
@@ -1726,6 +2467,20 @@ var MultiplayerHub = class {
       (r) => !r.isPrivate && !r.isPractice && r.status === "waiting" && r.players.length < this.maxPlayersForGame(r.gameId)
     ).sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((r) => this.toRoomPublic(r));
   }
+  getRoomPreview(code) {
+    const clean = code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const room = this.rooms.get(clean);
+    if (!room || room.isPractice) return null;
+    const host = room.players.find((p) => p.id === room.hostId) ?? room.players[0];
+    return {
+      code: room.code,
+      gameId: room.gameId,
+      hostName: host?.username ?? "A friend",
+      playerCount: room.players.length,
+      maxPlayers: this.maxPlayersForGame(room.gameId),
+      status: room.status
+    };
+  }
   notifyFriendsChanged(userIds) {
     for (const uid of userIds) {
       this.sendToUser(uid, { type: "friends:changed" });
@@ -1742,7 +2497,8 @@ var MultiplayerHub = class {
       status: room.status,
       players: room.players.map((p) => ({ ...p })),
       createdAt: room.createdAt,
-      isPractice: room.isPractice
+      isPractice: room.isPractice,
+      todCategory: room.todCategory
     };
   }
   send(ws, msg) {
@@ -1812,7 +2568,10 @@ var MultiplayerHub = class {
       if (msg.type === "auth") {
         const uid = verifyToken(msg.token);
         if (!uid) {
-          this.send(ws, { type: "auth:error", message: "Session expired. Please sign in again." });
+          if (this.userBySocket.has(ws)) {
+            return;
+          }
+          this.send(ws, { type: "auth:error", message: "Refreshing session..." });
           return;
         }
         this.bindAuthenticatedSocket(ws, uid);
@@ -1820,7 +2579,7 @@ var MultiplayerHub = class {
       }
       const userId = this.userBySocket.get(ws);
       if (!userId) {
-        this.send(ws, { type: "auth:error", message: "Not authenticated." });
+        this.send(ws, { type: "auth:error", message: "Refreshing session..." });
         return;
       }
       this.handleMessage(userId, ws, msg);
@@ -1914,15 +2673,24 @@ var MultiplayerHub = class {
         this.destroyRoom(room.code);
         return;
       }
-      if (room.gameId === "truth-or-dare") {
-        return;
-      }
-      for (const other of room.players) {
-        if (other.id !== userId) {
-          this.sendToUser(other.id, {
-            type: "match:opponent_disconnected",
-            secondsLeft: Math.round(DISCONNECT_GRACE_MS / 1e3)
-          });
+      if (room.gameId !== "truth-or-dare") {
+        for (const other of room.players) {
+          if (other.id !== userId) {
+            this.sendToUser(other.id, {
+              type: "match:opponent_disconnected",
+              secondsLeft: Math.round(DISCONNECT_GRACE_MS / 1e3)
+            });
+          }
+        }
+      } else {
+        for (const other of room.players) {
+          if (other.id !== userId && other.connected) {
+            this.sendToUser(other.id, {
+              type: "toast",
+              level: "info",
+              message: `${player.username} disconnected (30s to reconnect).`
+            });
+          }
         }
       }
       const existingTimer = this.disconnectTimers.get(userId);
@@ -1933,7 +2701,19 @@ var MultiplayerHub = class {
         if (!current || !current.session) return;
         const p = current.players.find((pl) => pl.id === userId);
         if (p && !p.connected && (current.status === "playing" || current.status === "starting")) {
-          current.session.forfeit(userId);
+          if (current.gameId === "truth-or-dare") {
+            if (current.hostId === userId) {
+              const nextHost = current.players.find((pl) => pl.id !== userId && pl.connected && !pl.isBot);
+              if (nextHost) {
+                current.hostId = nextHost.id;
+                current.session.setHostId?.(nextHost.id);
+                this.broadcastRoomState(current);
+              }
+            }
+            current.session.handlePlayerLeft?.(userId);
+          } else {
+            current.session.forfeit(userId);
+          }
         }
       }, DISCONNECT_GRACE_MS);
       this.disconnectTimers.set(userId, timer);
@@ -1955,12 +2735,56 @@ var MultiplayerHub = class {
         break;
       case "room:create":
         if (!isValidGameId(msg.gameId)) return;
-        this.createRoom(userId, msg.gameId, Boolean(msg.isPrivate), msg.bestOf === 5 ? 5 : 3, false);
+        this.createRoom(
+          userId,
+          msg.gameId,
+          Boolean(msg.isPrivate),
+          msg.bestOf === 5 ? 5 : 3,
+          false,
+          VALID_TOD_CATEGORIES.includes(msg.todCategory) ? msg.todCategory : "funny"
+        );
         break;
       case "room:practice":
         if (!isValidGameId(msg.gameId)) return;
-        this.createRoom(userId, msg.gameId, true, msg.bestOf === 5 ? 5 : 3, true);
+        this.createRoom(
+          userId,
+          msg.gameId,
+          true,
+          msg.bestOf === 5 ? 5 : 3,
+          true,
+          VALID_TOD_CATEGORIES.includes(msg.todCategory) ? msg.todCategory : "funny"
+        );
         break;
+      case "room:set_category": {
+        const code = this.roomCodeByUser.get(userId);
+        if (!code) return;
+        const room = this.rooms.get(code);
+        if (!room || room.gameId !== "truth-or-dare" || room.hostId !== userId || room.status !== "waiting") return;
+        if (VALID_TOD_CATEGORIES.includes(msg.category)) {
+          room.todCategory = msg.category;
+          this.broadcastRoomState(room);
+        }
+        break;
+      }
+      case "room:update_name": {
+        if (typeof msg.username !== "string") return;
+        const res = updateUserProfile(userId, { username: msg.username });
+        if (!res.ok) {
+          this.send(ws, { type: "toast", level: "error", message: res.error });
+          return;
+        }
+        const code = this.roomCodeByUser.get(userId);
+        if (code) {
+          const room = this.rooms.get(code);
+          const p = room?.players.find((pl) => pl.id === userId);
+          if (room && p) {
+            const pub = toPublicUser(userId, this.getPresence);
+            if (pub) p.username = pub.username;
+            this.broadcastRoomState(room);
+          }
+        }
+        break;
+      }
       case "room:join":
         if (typeof msg.code !== "string") return;
         this.joinRoomByCode(userId, msg.code.trim().toUpperCase());
@@ -2055,10 +2879,10 @@ var MultiplayerHub = class {
     this.queue.delete(userId);
     this.sendToUser(userId, { type: "queue:status", searching: false, gameId: null, elapsedSec: 0 });
   }
-  createRoom(userId, gameId, isPrivate, bestOf, isPractice) {
+  createRoom(userId, gameId, isPrivate, bestOf, isPractice, todCategory = "funny") {
     this.leaveQueue(userId);
     this.leaveRoom(userId);
-    const host = this.toRoomPlayer(userId, isPractice);
+    const host = this.toRoomPlayer(userId, true);
     if (!host) return null;
     const code = generateRoomCode(new Set(this.rooms.keys()));
     const players = [host];
@@ -2111,7 +2935,8 @@ var MultiplayerHub = class {
       createdAt: Date.now(),
       isPractice,
       session: null,
-      rematchVotes: /* @__PURE__ */ new Set()
+      rematchVotes: /* @__PURE__ */ new Set(),
+      todCategory: gameId === "truth-or-dare" ? todCategory : void 0
     };
     this.rooms.set(code, room);
     this.roomCodeByUser.set(userId, code);
@@ -2145,7 +2970,7 @@ var MultiplayerHub = class {
     }
     this.leaveQueue(userId);
     this.leaveRoom(userId);
-    const joiner = this.toRoomPlayer(userId, false);
+    const joiner = this.toRoomPlayer(userId, room.gameId !== "truth-or-dare");
     if (!joiner) return;
     room.players.push(joiner);
     this.roomCodeByUser.set(userId, room.code);
@@ -2165,6 +2990,24 @@ var MultiplayerHub = class {
     const room = this.rooms.get(code);
     if (!room) return;
     if (room.session && (room.status === "playing" || room.status === "starting") && !room.isPractice) {
+      if (room.gameId === "truth-or-dare") {
+        const wasHost = room.hostId === userId;
+        room.players = room.players.filter((p) => p.id !== userId);
+        if (room.players.length === 0) {
+          this.destroyRoom(code);
+          return;
+        }
+        if (wasHost) {
+          const nextHost = room.players.find((pl) => pl.connected && !pl.isBot) ?? room.players[0];
+          room.hostId = nextHost.id;
+          room.session.setHostId?.(nextHost.id);
+        }
+        room.session.handlePlayerLeft?.(userId);
+        this.broadcastRoomState(room);
+        this.broadcastUserPresence(userId);
+        this.broadcastPresenceStats();
+        return;
+      }
       room.session.forfeit(userId);
       room.players = room.players.filter((p) => p.id !== userId);
       if (room.players.length === 0) {
@@ -2274,9 +3117,11 @@ var MultiplayerHub = class {
       gameId: room.gameId,
       players: playerIds,
       hostId: room.hostId,
+      initialCategory: room.todCategory ?? "funny",
       playerNames,
       bestOf: room.bestOf,
       isPractice: room.isPractice,
+      getConnectedIds: () => room.players.filter((p) => p.connected).map((p) => p.id),
       emitState: (forUserId, state) => {
         this.sendToUser(forUserId, { type: "match:state", state });
       },
@@ -2484,6 +3329,7 @@ function resolveRequestSession(req, res) {
   return { userId: device.userId, token: device.token, isDeviceAuto: true };
 }
 async function start() {
+  console.log(`Starting MiniVerse server (mode: ${IS_PROD ? "production" : "development"}, port: ${PORT})...`);
   const app = express();
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
@@ -2504,6 +3350,10 @@ async function start() {
     req.userId = uid;
     next();
   };
+  let activeStorage = "local";
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, storage: activeStorage });
+  });
   app.get("/api/meta", (_req, res) => {
     res.json({
       games: GAME_REGISTRY,
@@ -2672,26 +3522,121 @@ async function start() {
     hub.notifyFriendsChanged([req.userId, friendId]);
     res.json({ ok: true });
   });
+  const escapeHtmlAttr = (value) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const getPublicOrigin = (req) => {
+    const rawProto = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim().toLowerCase();
+    const proto = rawProto === "http" ? "http" : "https";
+    const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+    if (rawHost && /^[a-zA-Z0-9.:-]+$/.test(rawHost)) {
+      return `${proto}://${rawHost}`;
+    }
+    const envUrl = process.env.APP_URL?.trim();
+    if (envUrl) {
+      try {
+        return new URL(envUrl).origin;
+      } catch {
+      }
+    }
+    return `http://localhost:${PORT}`;
+  };
+  const injectOpenGraphTags = (html, req) => {
+    const origin = getPublicOrigin(req);
+    const joinRaw = typeof req.query.join === "string" ? req.query.join : typeof req.query.room === "string" ? req.query.room : "";
+    const cleanJoin = joinRaw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const roomPreview = /^[A-Z0-9]{4,8}$/.test(cleanJoin) ? hub.getRoomPreview(cleanJoin) : null;
+    let title = "MiniVerse \u2014 Play Live Multiplayer Mini Games";
+    let description = "Play Truth or Dare, Quiz Battle, and Rock Paper Scissors live with friends. Instant rooms, no login required.";
+    let imagePath = "/og/miniverse-preview.jpg";
+    let imageAlt = "MiniVerse \u2014 Truth or Dare, Quiz Battle, and Rock Paper Scissors";
+    let canonicalUrl = `${origin}/`;
+    if (roomPreview) {
+      const gameInfo = GAME_REGISTRY.find((g) => g.id === roomPreview.gameId);
+      const gameName = gameInfo?.name ?? "MiniVerse";
+      title = `Join ${gameName} Room (${roomPreview.code}) \u2014 MiniVerse`;
+      description = `${roomPreview.hostName} invited you to play ${gameName} (${roomPreview.playerCount}/${roomPreview.maxPlayers} players). Tap to join instantly \u2014 no login required.`;
+      imagePath = `/og/${roomPreview.gameId}.jpg`;
+      imageAlt = `${gameName} on MiniVerse`;
+      canonicalUrl = `${origin}/?join=${encodeURIComponent(roomPreview.code)}`;
+    } else if (/^[A-Z0-9]{4,8}$/.test(cleanJoin)) {
+      title = `Join Room ${cleanJoin} \u2014 MiniVerse`;
+      description = "Tap the invite link to jump straight into the live MiniVerse game room with your friends.";
+      canonicalUrl = `${origin}/?join=${encodeURIComponent(cleanJoin)}`;
+    }
+    const imageUrl = `${origin}${imagePath}`;
+    const ogBlock = [
+      `<title>${escapeHtmlAttr(title)}</title>`,
+      `<meta name="description" content="${escapeHtmlAttr(description)}" />`,
+      `<meta property="og:site_name" content="MiniVerse" />`,
+      `<meta property="og:type" content="website" />`,
+      `<meta property="og:url" content="${escapeHtmlAttr(canonicalUrl)}" />`,
+      `<meta property="og:title" content="${escapeHtmlAttr(title)}" />`,
+      `<meta property="og:description" content="${escapeHtmlAttr(description)}" />`,
+      `<meta property="og:image" content="${escapeHtmlAttr(imageUrl)}" />`,
+      `<meta property="og:image:secure_url" content="${escapeHtmlAttr(imageUrl)}" />`,
+      `<meta property="og:image:type" content="image/jpeg" />`,
+      `<meta property="og:image:width" content="1200" />`,
+      `<meta property="og:image:height" content="630" />`,
+      `<meta property="og:image:alt" content="${escapeHtmlAttr(imageAlt)}" />`,
+      `<meta name="twitter:card" content="summary_large_image" />`,
+      `<meta name="twitter:title" content="${escapeHtmlAttr(title)}" />`,
+      `<meta name="twitter:description" content="${escapeHtmlAttr(description)}" />`,
+      `<meta name="twitter:image" content="${escapeHtmlAttr(imageUrl)}" />`,
+      `<link rel="canonical" href="${escapeHtmlAttr(canonicalUrl)}" />`
+    ].join("\n    ");
+    const stripped = html.replace(/<title>[\s\S]*?<\/title>\s*/gi, "").replace(/<meta\s+name="(?:description|twitter:[^"]+)"[^>]*>\s*/gi, "").replace(/<meta\s+property="og:[^"]+"[^>]*>\s*/gi, "").replace(/<link\s+rel="canonical"[^>]*>\s*/gi, "");
+    return stripped.replace("</head>", `    ${ogBlock}
+  </head>`);
+  };
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: "spa"
     });
+    app.get(["/", "/index.html"], async (req, res, next) => {
+      try {
+        const indexFile = path3.resolve(process.cwd(), "index.html");
+        const template = fs3.readFileSync(indexFile, "utf-8");
+        const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+        const withOg = injectOpenGraphTags(transformed, req);
+        res.status(200).setHeader("Content-Type", "text/html; charset=utf-8").send(withOg);
+      } catch (err) {
+        next(err);
+      }
+    });
     app.use(vite.middlewares);
   } else {
     const distDir = path3.resolve(process.cwd(), "dist");
-    app.use(express.static(distDir));
-    app.get("*", (_req, res) => {
+    app.use(
+      "/og",
+      express.static(path3.join(distDir, "og"), {
+        maxAge: "7d",
+        immutable: false
+      })
+    );
+    app.use(express.static(distDir, { index: false }));
+    app.get("*", (req, res) => {
       const indexFile = path3.join(distDir, "index.html");
       if (fs3.existsSync(indexFile)) {
-        res.sendFile(indexFile);
+        const template = fs3.readFileSync(indexFile, "utf-8");
+        const withOg = injectOpenGraphTags(template, req);
+        res.status(200).setHeader("Content-Type", "text/html; charset=utf-8").send(withOg);
       } else {
         res.status(404).send("App build not found.");
       }
     });
   }
+  const initResult = await initStore();
+  activeStorage = initResult.storage;
+  const shutdown = () => {
+    void closeMongo().finally(() => process.exit(0));
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`MiniVerse server listening on http://localhost:${PORT}`);
+    console.log(
+      `MiniVerse server listening on http://0.0.0.0:${PORT} (storage: ${activeStorage})`
+    );
   });
 }
 start().catch((err) => {

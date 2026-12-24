@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Camera,
   Check,
+  ChevronDown,
   Clock,
   Crown,
   Flame,
@@ -18,6 +19,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Trophy,
+  Users,
   X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
@@ -192,6 +194,7 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [recording, setRecording] = useState(false);
   const [recordSec, setRecordSec] = useState(0);
+  const [playersOpen, setPlayersOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -430,7 +433,7 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
       )}
 
       {/* Top Match Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+      <div className="rounded-2xl bg-[#10131b]/90 border border-white/[0.08] px-3 py-2.5 sm:px-4 flex flex-wrap items-center justify-between gap-2.5 backdrop-blur-md">
         <button
           type="button"
           onClick={() =>
@@ -447,30 +450,31 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
               onConfirm: leaveRoom,
             })
           }
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer"
+          className="h-9 px-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300 hover:text-white transition-colors cursor-pointer"
         >
-          <ArrowLeft className="w-4 h-4" />
+          <ArrowLeft className="w-3.5 h-3.5" />
           <span>Exit</span>
         </button>
 
         <div className="flex items-center gap-2 text-xs text-zinc-400 font-mono tabular-nums">
-          <span className="text-rose-400 font-semibold capitalize">{state.selectedCategory}</span>
-          <span>·</span>
-          <span>
-            Round {Math.min(state.turn, state.maxTurns)}/{state.maxTurns}
+          <span className="px-2 py-0.5 rounded-md bg-rose-500/12 border border-rose-400/25 text-rose-300 font-semibold capitalize">
+            {state.selectedCategory}
           </span>
-          <span>·</span>
-          <span className="text-[#f4b942]">Skip: {mySkipsLeft}</span>
+          <span className="text-zinc-300">
+            R{Math.min(state.turn, state.maxTurns)}/{state.maxTurns}
+          </span>
+          <span className="text-zinc-600">·</span>
+          <span className="text-[#f4b942]">Skip {mySkipsLeft}</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => {
               setNewCat(state.selectedCategory);
               setShowAddPrompt(true);
             }}
-            className="h-9 px-3 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center gap-1 cursor-pointer"
+            className="h-9 px-2.5 sm:px-3 rounded-xl mv-btn-secondary text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5 text-[#f4b942]" />
             <span className="hidden sm:inline">Add Prompt</span>
@@ -487,7 +491,7 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
                   onConfirm: () => sendWs({ type: 'game:action', action: { kind: 'tod_end_game' } }),
                 })
               }
-              className="h-9 px-3 rounded-xl mv-btn-secondary text-xs font-medium text-zinc-400 hover:text-rose-400 cursor-pointer"
+              className="h-9 px-2.5 sm:px-3 rounded-xl bg-rose-500/10 hover:bg-rose-500/18 border border-rose-400/25 text-xs font-semibold text-rose-300 cursor-pointer transition-colors"
             >
               End
             </button>
@@ -497,35 +501,37 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
 
       {/* Category Switcher (Host only) */}
       {isHost && state.phase !== 'finished' && (
-        <div className="flex items-center gap-1.5">
-          {TOD_CATEGORIES.map((cat) => {
-            const active = state.selectedCategory === cat.id;
-            return (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() =>
-                  sendWs({
-                    type: 'game:action',
-                    action: { kind: 'tod_set_category', category: cat.id as TodCategory },
-                  })
-                }
-                className={`h-9 px-3.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                  active
-                    ? 'bg-rose-500/20 border border-rose-400/50 text-rose-200'
-                    : 'bg-[#0f1117] border border-white/[0.07] text-zinc-400 hover:text-white'
-                }`}
-              >
-                {cat.label}
-              </button>
-            );
-          })}
+        <div className="flex items-center justify-center sm:justify-start">
+          <div className="inline-flex p-1 rounded-xl bg-[#0e1118] border border-white/[0.07] gap-1">
+            {TOD_CATEGORIES.map((cat) => {
+              const active = state.selectedCategory === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() =>
+                    sendWs({
+                      type: 'game:action',
+                      action: { kind: 'tod_set_category', category: cat.id as TodCategory },
+                    })
+                  }
+                  className={`h-8 px-3.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    active
+                      ? 'bg-rose-500/20 border border-rose-400/45 text-rose-200'
+                      : 'border border-transparent text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 
-      {/* Main Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4 sm:gap-5 items-start">
-        {/* Left: Virtual Bottle & Active Stage */}
+      {/* Main Layout: 1. Main Game Screen -> 2. Live Chat -> 3. Players Dropdown */}
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-4 sm:gap-5 items-start">
+        {/* Left / First: Virtual Bottle & Active Stage */}
         <div className="rounded-3xl mv-panel p-4 sm:p-7 min-h-[420px] sm:min-h-[470px] flex flex-col justify-between relative overflow-hidden">
           <div
             aria-hidden="true"
@@ -1027,104 +1033,214 @@ export function TruthOrDareGame({ state }: { state: TodMatchState }) {
           )}
         </div>
 
-        {/* Right: Players + Live Chat */}
-        <aside className="space-y-4">
-          {/* Players */}
-          <div className="rounded-3xl mv-panel overflow-hidden">
-            <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between">
-              <h3 className="text-xs font-semibold text-zinc-200">Players</h3>
-              <span className="text-[11px] font-mono text-zinc-500">{players.length}/8</span>
+        {/* Right / Below: 2. Live Chat -> 3. Players Dropdown */}
+        <aside className="space-y-3.5">
+          {/* 2. Live Room Chat (Truth answers & banter) */}
+          <div className="rounded-3xl mv-panel flex flex-col h-[310px] sm:h-[340px] lg:h-[380px] overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/[0.07] bg-white/[0.015] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-lg bg-[#f4b942]/12 border border-[#f4b942]/25 flex items-center justify-center text-[#f4b942]">
+                  <MessageCircle className="w-3.5 h-3.5" />
+                </div>
+                <h3 className="text-xs font-semibold text-white tracking-wide">Live Chat</h3>
+              </div>
+              <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
+                {state.chatMessages.length}
+              </span>
             </div>
-            <div className="divide-y divide-white/[0.05] max-h-56 overflow-y-auto">
-              {rankedPlayers.map((p, idx) => {
-                const st = state.playerStats[p.id];
-                const isSelected = p.id === state.selectedPlayerId && state.phase !== 'idle';
-                const isHostRow = p.id === effectiveHostId;
-                return (
-                  <div
-                    key={p.id}
-                    className={`px-4 py-2.5 flex items-center justify-between gap-2 ${
-                      isSelected ? 'bg-rose-500/[0.1]' : ''
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Avatar
-                        avatarId={p.avatarId}
-                        username={p.username}
-                        size="xs"
-                        status={p.connected ? 'online' : 'offline'}
-                        showStatusDot
-                      />
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-white truncate flex items-center gap-1">
-                          {(isHostRow || (idx === 0 && (st?.score ?? 0) > 0)) && (
-                            <Crown className={`w-3 h-3 shrink-0 ${isHostRow ? 'text-[#f4b942]' : 'text-emerald-400'}`} />
-                          )}
-                          <span className="truncate">{p.username}</span>
-                        </p>
-                        <p className="text-[10.5px] font-mono text-zinc-400">
-                          {!p.connected
-                            ? 'Reconnecting...'
-                            : `Skip: ${st?.skipsLeft ?? state.maxSkipsPerPlayer}`}
-                        </p>
+
+            <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2.5 text-xs">
+              {state.chatMessages.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-zinc-500 text-[11.5px]">
+                  চ্যাটে প্রথম মেসেজ দিন...
+                </div>
+              ) : (
+                state.chatMessages.map((m) => {
+                  const isMine = m.userId === user.id;
+                  if (m.kind === 'system') {
+                    return (
+                      <div key={m.id} className="flex items-center gap-2 py-0.5">
+                        <span className="flex-1 h-px bg-white/[0.06]" />
+                        <span className="text-[10.5px] text-zinc-500 text-center max-w-[82%] leading-snug">
+                          {m.text}
+                        </span>
+                        <span className="flex-1 h-px bg-white/[0.06]" />
+                      </div>
+                    );
+                  }
+                  if (m.kind === 'truth_answer') {
+                    return (
+                      <div
+                        key={m.id}
+                        className="p-2.5 rounded-2xl bg-indigo-500/12 border border-indigo-400/25 shadow-sm"
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className="text-[11px] font-semibold text-indigo-300">{m.username}</span>
+                          <span className="text-[9.5px] font-mono uppercase tracking-wider text-indigo-300/80">
+                            Truth Answer
+                          </span>
+                        </div>
+                        <p className="text-zinc-100 leading-relaxed break-words">{m.text}</p>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div
+                      key={m.id}
+                      className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                    >
+                      <span className="text-[10px] font-semibold text-zinc-400 px-1 mb-0.5">
+                        {isMine ? 'You' : m.username}
+                      </span>
+                      <div
+                        className={`max-w-[88%] px-3 py-2 rounded-2xl leading-relaxed break-words ${
+                          isMine
+                            ? 'bg-[#f4b942]/16 border border-[#f4b942]/30 text-zinc-100 rounded-tr-sm'
+                            : 'bg-white/[0.05] border border-white/[0.08] text-zinc-200 rounded-tl-sm'
+                        }`}
+                      >
+                        {m.text}
                       </div>
                     </div>
-                    <span className="font-mono text-sm font-bold text-white tabular-nums shrink-0">
-                      {st?.score ?? 0}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Live Room Chat (Truth answers & banter) */}
-          <div className="rounded-3xl mv-panel flex flex-col h-[270px] overflow-hidden">
-            <div className="px-4 py-3 border-b border-white/[0.06] flex items-center gap-2">
-              <MessageCircle className="w-3.5 h-3.5 text-[#f4b942]" />
-              <h3 className="text-xs font-semibold text-zinc-200">Live Chat</h3>
-            </div>
-            <div className="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2 text-xs">
-              {state.chatMessages.map((m) => (
-                <div
-                  key={m.id}
-                  className={
-                    m.kind === 'system'
-                      ? 'text-[11px] text-zinc-500 text-center italic'
-                      : m.kind === 'truth_answer'
-                        ? 'p-2 rounded-xl bg-indigo-500/12 border border-indigo-400/25'
-                        : ''
-                  }
-                >
-                  {m.kind === 'system' ? (
-                    <span>{m.text}</span>
-                  ) : (
-                    <>
-                      <span className="font-semibold text-[#f4b942]">{m.username}: </span>
-                      <span className="text-zinc-200 break-words">{m.text}</span>
-                    </>
-                  )}
-                </div>
-              ))}
+                  );
+                })
+              )}
               <div ref={chatEndRef} />
             </div>
-            <form onSubmit={handleChatSend} className="p-2.5 border-t border-white/[0.06] flex gap-2">
+
+            <form
+              onSubmit={handleChatSend}
+              className="p-2.5 border-t border-white/[0.07] bg-[#0b0d13]/60 flex items-center gap-2"
+            >
               <input
                 type="text"
                 maxLength={220}
                 value={chatText}
                 onChange={(e) => setChatText(e.target.value)}
                 placeholder="চ্যাটে লিখুন..."
-                className="flex-1 min-w-0 h-9 px-3 rounded-xl bg-[#0b0d13] border border-white/[0.09] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#f4b942]"
+                className="flex-1 min-w-0 h-10 px-3.5 rounded-xl bg-[#11141c] border border-white/[0.1] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#f4b942] transition-colors"
               />
               <button
                 type="submit"
                 aria-label="Send message"
-                className="w-9 h-9 rounded-xl mv-btn-primary flex items-center justify-center shrink-0 cursor-pointer"
+                className="w-10 h-10 rounded-xl mv-btn-primary flex items-center justify-center shrink-0 cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
               </button>
             </form>
+          </div>
+
+          {/* 3. Collapsible Players Dropdown Menu */}
+          <div className="rounded-3xl mv-panel overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setPlayersOpen((prev) => !prev)}
+              aria-expanded={playersOpen}
+              className="w-full px-4 py-3.5 flex items-center justify-between gap-3 hover:bg-white/[0.025] transition-colors cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-white/[0.05] border border-white/[0.09] flex items-center justify-center text-zinc-200 shrink-0">
+                  <Users className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-xs font-semibold text-white">Players</h3>
+                    <span className="text-[11px] font-mono text-zinc-400 tabular-nums">
+                      {players.length}/8
+                    </span>
+                  </div>
+                  {rankedPlayers[0] && (
+                    <p className="text-[10.5px] text-zinc-400 truncate mt-0.5">
+                      Top: <span className="text-zinc-200 font-medium">{rankedPlayers[0].username}</span>{' '}
+                      <span className="font-mono text-[#f4b942]">
+                        ({state.playerStats[rankedPlayers[0].id]?.score ?? 0} pts)
+                      </span>
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="hidden sm:flex -space-x-2">
+                  {rankedPlayers.slice(0, 3).map((p) => (
+                    <Avatar
+                      key={p.id}
+                      avatarId={p.avatarId}
+                      username={p.username}
+                      size="xs"
+                      className="ring-2 ring-[#0e1118]"
+                    />
+                  ))}
+                </div>
+                <ChevronDown
+                  className={`w-4 h-4 text-zinc-400 transition-transform duration-200 ${
+                    playersOpen ? 'rotate-180 text-white' : ''
+                  }`}
+                />
+              </div>
+            </button>
+
+            {playersOpen && (
+              <div className="border-t border-white/[0.06] divide-y divide-white/[0.05] max-h-64 overflow-y-auto animate-fade-in-up">
+                {rankedPlayers.map((p, idx) => {
+                  const st = state.playerStats[p.id];
+                  const score = st?.score ?? 0;
+                  const isSelected = p.id === state.selectedPlayerId && state.phase !== 'idle';
+                  const isHostRow = p.id === effectiveHostId;
+                  return (
+                    <div
+                      key={p.id}
+                      className={`px-4 py-2.5 flex items-center justify-between gap-2.5 ${
+                        isSelected ? 'bg-rose-500/[0.1] border-l-2 border-rose-400' : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-5 text-[11px] font-mono text-zinc-500 tabular-nums text-center shrink-0">
+                          {idx + 1}
+                        </span>
+                        <Avatar
+                          avatarId={p.avatarId}
+                          username={p.username}
+                          size="xs"
+                          status={p.connected ? 'online' : 'offline'}
+                          showStatusDot
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate flex items-center gap-1">
+                            {(isHostRow || (idx === 0 && score > 0)) && (
+                              <Crown
+                                className={`w-3 h-3 shrink-0 ${
+                                  isHostRow ? 'text-[#f4b942]' : 'text-emerald-400'
+                                }`}
+                              />
+                            )}
+                            <span className="truncate">{p.username}</span>
+                          </p>
+                          <p className="text-[10.5px] font-mono text-zinc-400">
+                            {!p.connected
+                              ? 'Reconnecting...'
+                              : isSelected
+                                ? 'Current turn'
+                                : `Skip: ${st?.skipsLeft ?? state.maxSkipsPerPlayer}`}
+                          </p>
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-lg font-mono text-xs font-bold tabular-nums shrink-0 ${
+                          score > 0
+                            ? 'bg-emerald-500/12 text-emerald-300'
+                            : score < 0
+                              ? 'bg-rose-500/14 text-rose-300'
+                              : 'bg-white/[0.05] text-zinc-300'
+                        }`}
+                      >
+                        {score > 0 ? `+${score}` : score}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </aside>
       </div>
