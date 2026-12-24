@@ -1,0 +1,2700 @@
+// server.ts
+import http from "node:http";
+import path3 from "node:path";
+import fs3 from "node:fs";
+import express from "express";
+import { createServer as createViteServer } from "vite";
+
+// src/shared/games.ts
+var GAME_REGISTRY = [
+  {
+    id: "quiz-battle",
+    name: "Quiz Battle",
+    tagline: "Head-to-head rapid trivia \xB7 7 rounds",
+    players: "1v1 Live",
+    avgDuration: "90 sec",
+    accent: "indigo",
+    maxPlayers: 2,
+    modes: [{ id: "standard", label: "7 Questions" }]
+  },
+  {
+    id: "rps",
+    name: "Rock Paper Scissors",
+    tagline: "Simultaneous secret reveal duel",
+    players: "1v1 Live",
+    avgDuration: "60 sec",
+    accent: "amber",
+    maxPlayers: 2,
+    modes: [
+      { id: "bo3", label: "Best of 3", bestOf: 3 },
+      { id: "bo5", label: "Best of 5", bestOf: 5 }
+    ]
+  },
+  {
+    id: "truth-or-dare",
+    name: "Truth or Dare",
+    tagline: "Spin wheel party mode \xB7 2\u20138 players",
+    players: "2\u20138 Live",
+    avgDuration: "5\u20138 min",
+    accent: "rose",
+    maxPlayers: 8,
+    modes: [{ id: "party", label: "Spin Wheel" }]
+  }
+];
+var TOD_REACTIONS = ["\u{1F602}", "\u{1F525}", "\u{1F44F}", "\u{1F631}", "\u2764\uFE0F", "\u{1F480}"];
+var ACHIEVEMENTS = [
+  {
+    id: "first_win",
+    title: "First Victory",
+    description: "Win your first match in MiniVerse",
+    icon: "trophy",
+    xpReward: 75
+  },
+  {
+    id: "quiz_victor",
+    title: "Mind Sharp",
+    description: "Win 3 Quiz Battle matches",
+    icon: "zap",
+    xpReward: 120
+  },
+  {
+    id: "rps_master",
+    title: "Outplayed",
+    description: "Win 3 Rock Paper Scissors duels",
+    icon: "shield",
+    xpReward: 120
+  },
+  {
+    id: "streak_3",
+    title: "Hot Streak",
+    description: "Reach a 3-match win streak",
+    icon: "flame",
+    xpReward: 150
+  },
+  {
+    id: "matches_10",
+    title: "Regular Competitor",
+    description: "Complete 10 total matches",
+    icon: "target",
+    xpReward: 160
+  },
+  {
+    id: "level_5",
+    title: "Rising Contender",
+    description: "Reach Player Level 5",
+    icon: "star",
+    xpReward: 200
+  },
+  {
+    id: "social_friend",
+    title: "Connected",
+    description: "Add your first friend",
+    icon: "users",
+    xpReward: 80
+  },
+  {
+    id: "daily_3",
+    title: "Dedicated",
+    description: "Claim 3 consecutive daily rewards",
+    icon: "calendar",
+    xpReward: 100
+  }
+];
+var DAILY_REWARD_SCHEDULE = [
+  { day: 1, xp: 50 },
+  { day: 2, xp: 75 },
+  { day: 3, xp: 100 },
+  { day: 4, xp: 130 },
+  { day: 5, xp: 160 },
+  { day: 6, xp: 200 },
+  { day: 7, xp: 300 }
+];
+var LEVEL_BASE_XP = 200;
+function computeLevelFromXp(totalXp) {
+  let level = 1;
+  let remaining = Math.max(0, totalXp);
+  let needed = LEVEL_BASE_XP;
+  while (remaining >= needed) {
+    remaining -= needed;
+    level += 1;
+    needed = LEVEL_BASE_XP + (level - 1) * 75;
+  }
+  return {
+    level,
+    xpCurrentLevel: remaining,
+    xpForNextLevel: needed
+  };
+}
+
+// server/multiplayer.ts
+import crypto3 from "node:crypto";
+import { WebSocketServer, WebSocket } from "ws";
+
+// server/questions.ts
+import fs from "node:fs";
+import path from "node:path";
+function loadQuizQuestions() {
+  const candidates = [
+    path.resolve(process.cwd(), "public/assets/aistudio/quiz-questions_db585cc8.json"),
+    path.resolve(process.cwd(), "dist/assets/aistudio/quiz-questions_db585cc8.json")
+  ];
+  for (const filePath of candidates) {
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const raw = fs.readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      const valid = [];
+      for (const item of parsed) {
+        if (!item || typeof item.question !== "string" || typeof item.category !== "string" || !Array.isArray(item.options) || item.options.length !== 4 || item.options.some((opt) => typeof opt !== "string") || !Number.isInteger(item.answer) || item.answer < 0 || item.answer > 3) {
+          continue;
+        }
+        valid.push({
+          id: `bn-${item.id}`,
+          category: item.category.trim(),
+          question: item.question.trim(),
+          options: [
+            item.options[0].trim(),
+            item.options[1].trim(),
+            item.options[2].trim(),
+            item.options[3].trim()
+          ],
+          correctIndex: item.answer
+        });
+      }
+      if (valid.length > 0) {
+        return valid;
+      }
+    } catch {
+    }
+  }
+  return [];
+}
+var QUIZ_QUESTION_BANK = loadQuizQuestions();
+function pickRandomQuestions(count) {
+  const pool = [...QUIZ_QUESTION_BANK];
+  for (let i = pool.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return pool.slice(0, Math.min(count, pool.length));
+}
+
+// server/store.ts
+import crypto from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+var DATA_DIR = path2.resolve(process.cwd(), "data");
+var DB_PATH = path2.join(DATA_DIR, "miniverse-db.json");
+var TOKEN_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+var DEFAULT_AVATARS = ["owl", "phoenix", "wolf", "hex", "crown", "prism", "dragon", "panther", "fox"];
+var BOT_USER_ID = "__miniverse_practice_ai__";
+function utcDateKey(ts = Date.now()) {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+function verifyPassword(password, storedHash) {
+  const parts = storedHash.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const keyBuf = Buffer.from(keyHex, "hex");
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+function signToken(userId) {
+  const payload = Buffer.from(JSON.stringify({ uid: userId, iat: Date.now() })).toString("base64url");
+  const sig = crypto.createHmac("sha256", TOKEN_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+function verifyToken(token) {
+  if (typeof token !== "string") return null;
+  const dot = token.indexOf(".");
+  if (dot <= 0) return null;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  if (!payload || !sig) return null;
+  const expected = crypto.createHmac("sha256", TOKEN_SECRET).update(payload).digest("base64url");
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (typeof parsed.uid !== "string" || !parsed.uid) return null;
+    if (!db.users[parsed.uid]) return null;
+    return parsed.uid;
+  } catch {
+    return null;
+  }
+}
+var db = {
+  users: {},
+  friendRequests: [],
+  friendships: [],
+  matches: []
+};
+function ensureDataDir() {
+  if (!fs2.existsSync(DATA_DIR)) {
+    fs2.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+function loadDb() {
+  ensureDataDir();
+  if (!fs2.existsSync(DB_PATH)) {
+    saveDbSync();
+    return;
+  }
+  try {
+    const raw = fs2.readFileSync(DB_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    db = {
+      users: parsed.users ?? {},
+      friendRequests: Array.isArray(parsed.friendRequests) ? parsed.friendRequests : [],
+      friendships: Array.isArray(parsed.friendships) ? parsed.friendships : [],
+      matches: Array.isArray(parsed.matches) ? parsed.matches : []
+    };
+  } catch {
+    db = { users: {}, friendRequests: [], friendships: [], matches: [] };
+    saveDbSync();
+  }
+}
+function saveDbSync() {
+  ensureDataDir();
+  const tmpPath = `${DB_PATH}.tmp`;
+  fs2.writeFileSync(tmpPath, JSON.stringify(db, null, 2), "utf8");
+  fs2.renameSync(tmpPath, DB_PATH);
+}
+var saveTimer = null;
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      saveDbSync();
+    } catch (err) {
+      console.error("Failed to persist MiniVerse database:", err);
+    }
+  }, 150);
+}
+loadDb();
+function generatePlayerId() {
+  const existing = new Set(Object.values(db.users).map((u) => u.playerId));
+  for (let i = 0; i < 100; i += 1) {
+    const num = Math.floor(1e3 + Math.random() * 9e3);
+    const candidate = `MV-${num}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+  return `MV-${Date.now().toString().slice(-6)}`;
+}
+function sanitizeUsername(raw) {
+  return raw.trim().replace(/[^a-zA-Z0-9_]/g, "").slice(0, 18);
+}
+function getBotPublic() {
+  return {
+    id: BOT_USER_ID,
+    playerId: "MV-BOT",
+    username: "PracticeBot",
+    avatarId: "prism",
+    level: 5,
+    xp: 900,
+    xpCurrentLevel: 100,
+    xpForNextLevel: 500,
+    wins: 0,
+    losses: 0,
+    draws: 0,
+    winStreak: 0,
+    bestStreak: 0,
+    totalMatches: 0,
+    onlineStatus: "online",
+    activeGame: null,
+    lastSeen: Date.now(),
+    achievements: [],
+    dailyStreak: 0,
+    lastDailyClaimDate: null,
+    isBot: true
+  };
+}
+function toPublicUser(userId, presenceFn) {
+  if (userId === BOT_USER_ID) return getBotPublic();
+  const u = db.users[userId];
+  if (!u) return null;
+  const lvl = computeLevelFromXp(u.xp);
+  const pres = presenceFn ? presenceFn(u.id) : { status: "offline", activeGame: null };
+  return {
+    id: u.id,
+    playerId: u.playerId,
+    username: u.username,
+    avatarId: u.avatarId,
+    level: lvl.level,
+    xp: u.xp,
+    xpCurrentLevel: lvl.xpCurrentLevel,
+    xpForNextLevel: lvl.xpForNextLevel,
+    wins: u.wins,
+    losses: u.losses,
+    draws: u.draws,
+    winStreak: u.winStreak,
+    bestStreak: u.bestStreak,
+    totalMatches: u.wins + u.losses + u.draws,
+    onlineStatus: pres.status,
+    activeGame: pres.activeGame,
+    lastSeen: u.lastSeen,
+    achievements: [...u.achievements],
+    dailyStreak: u.dailyStreak,
+    lastDailyClaimDate: u.lastDailyClaimDate,
+    isGuest: u.isGuest
+  };
+}
+function getPrivateUser(userId, presenceFn) {
+  const pub = toPublicUser(userId, presenceFn);
+  const u = db.users[userId];
+  if (!pub || !u) return null;
+  return { ...pub, email: u.email };
+}
+function createUserAccount(input) {
+  const email = input.email.trim().toLowerCase();
+  const username = sanitizeUsername(input.username);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { ok: false, error: "Enter a valid email address." };
+  }
+  if (username.length < 3) {
+    return { ok: false, error: "Username must be at least 3 characters (letters, numbers, underscore)." };
+  }
+  if (input.password.length < 6) {
+    return { ok: false, error: "Password must be at least 6 characters." };
+  }
+  const usernameLower = username.toLowerCase();
+  if (Object.values(db.users).some((u) => u.email === email)) {
+    return { ok: false, error: "An account with this email already exists." };
+  }
+  if (Object.values(db.users).some((u) => u.usernameLower === usernameLower)) {
+    return { ok: false, error: "That username is already taken." };
+  }
+  const id = crypto.randomUUID();
+  const avatarId = input.avatarId && DEFAULT_AVATARS.includes(input.avatarId) ? input.avatarId : "owl";
+  db.users[id] = {
+    id,
+    playerId: generatePlayerId(),
+    email,
+    username,
+    usernameLower,
+    passwordHash: hashPassword(input.password),
+    avatarId,
+    xp: 0,
+    wins: 0,
+    losses: 0,
+    draws: 0,
+    quizWins: 0,
+    rpsWins: 0,
+    winStreak: 0,
+    bestStreak: 0,
+    achievements: [],
+    dailyStreak: 0,
+    lastDailyClaimDate: null,
+    lastSeen: Date.now(),
+    createdAt: Date.now(),
+    isGuest: false
+  };
+  saveDbSync();
+  return { ok: true, userId: id, token: signToken(id) };
+}
+function createGuestAccount(desiredName) {
+  const base = sanitizeUsername(desiredName || "") || `Player`;
+  const suffix = Math.floor(100 + Math.random() * 900);
+  let username = `${base.slice(0, 12)}${suffix}`;
+  while (Object.values(db.users).some((u) => u.usernameLower === username.toLowerCase())) {
+    username = `Player${Math.floor(1e3 + Math.random() * 8999)}`;
+  }
+  const id = crypto.randomUUID();
+  const avatarId = DEFAULT_AVATARS[Math.floor(Math.random() * 3)] || "owl";
+  db.users[id] = {
+    id,
+    playerId: generatePlayerId(),
+    email: `${username.toLowerCase()}@guest.miniverse.local`,
+    username,
+    usernameLower: username.toLowerCase(),
+    passwordHash: hashPassword(crypto.randomBytes(24).toString("hex")),
+    avatarId,
+    xp: 0,
+    wins: 0,
+    losses: 0,
+    draws: 0,
+    quizWins: 0,
+    rpsWins: 0,
+    winStreak: 0,
+    bestStreak: 0,
+    achievements: [],
+    dailyStreak: 0,
+    lastDailyClaimDate: null,
+    lastSeen: Date.now(),
+    createdAt: Date.now(),
+    isGuest: true
+  };
+  saveDbSync();
+  return { userId: id, token: signToken(id) };
+}
+function hashDeviceIp(normalizedIp) {
+  const salt = process.env.DEVICE_IP_SALT || "miniverse-ip-v1";
+  return crypto.createHash("sha256").update(`${salt}:${normalizedIp}`).digest("hex");
+}
+function getOrCreateDeviceAccount(normalizedIp) {
+  if (!normalizedIp || normalizedIp === "unknown") {
+    return createGuestAccount();
+  }
+  const deviceKey = hashDeviceIp(normalizedIp);
+  const existing = Object.values(db.users).find(
+    (u) => u.isGuest && u.deviceKey === deviceKey
+  );
+  if (existing) {
+    existing.lastSeen = Date.now();
+    scheduleSave();
+    return { userId: existing.id, token: signToken(existing.id) };
+  }
+  let username = `Player${Math.floor(1e3 + Math.random() * 8999)}`;
+  while (Object.values(db.users).some((u) => u.usernameLower === username.toLowerCase())) {
+    username = `Player${Math.floor(1e3 + Math.random() * 8999)}`;
+  }
+  const id = crypto.randomUUID();
+  const avatarId = DEFAULT_AVATARS[Math.floor(Math.random() * DEFAULT_AVATARS.length)] || "owl";
+  db.users[id] = {
+    id,
+    playerId: generatePlayerId(),
+    email: `${username.toLowerCase()}@device.miniverse.local`,
+    username,
+    usernameLower: username.toLowerCase(),
+    passwordHash: hashPassword(crypto.randomBytes(24).toString("hex")),
+    avatarId,
+    xp: 0,
+    wins: 0,
+    losses: 0,
+    draws: 0,
+    quizWins: 0,
+    rpsWins: 0,
+    winStreak: 0,
+    bestStreak: 0,
+    achievements: [],
+    dailyStreak: 0,
+    lastDailyClaimDate: null,
+    lastSeen: Date.now(),
+    createdAt: Date.now(),
+    isGuest: true,
+    deviceKey
+  };
+  saveDbSync();
+  return { userId: id, token: signToken(id) };
+}
+function authenticateUser(identifier, password) {
+  const norm = identifier.trim().toLowerCase();
+  if (!norm || !password) {
+    return { ok: false, error: "Enter your email or username and password." };
+  }
+  const user = Object.values(db.users).find(
+    (u) => !u.isGuest && (u.email === norm || u.usernameLower === norm || u.playerId.toLowerCase() === norm)
+  );
+  if (!user || !verifyPassword(password, user.passwordHash)) {
+    return { ok: false, error: "Invalid credentials. Please try again." };
+  }
+  user.lastSeen = Date.now();
+  scheduleSave();
+  return { ok: true, userId: user.id, token: signToken(user.id) };
+}
+function updateUserProfile(userId, patch) {
+  const user = db.users[userId];
+  if (!user) return { ok: false, error: "Account not found." };
+  if (typeof patch.username === "string") {
+    const clean = sanitizeUsername(patch.username);
+    if (clean.length < 3) {
+      return { ok: false, error: "Username must be at least 3 characters." };
+    }
+    const lower = clean.toLowerCase();
+    const conflict = Object.values(db.users).some((u) => u.id !== userId && u.usernameLower === lower);
+    if (conflict) return { ok: false, error: "That username is already taken." };
+    user.username = clean;
+    user.usernameLower = lower;
+  }
+  if (typeof patch.avatarId === "string" && DEFAULT_AVATARS.includes(patch.avatarId)) {
+    user.avatarId = patch.avatarId;
+  }
+  user.lastSeen = Date.now();
+  scheduleSave();
+  return { ok: true };
+}
+function touchLastSeen(userId) {
+  const u = db.users[userId];
+  if (!u) return;
+  u.lastSeen = Date.now();
+  scheduleSave();
+}
+function checkAchievements(user) {
+  const newlyUnlocked = [];
+  const grant = (id) => {
+    if (user.achievements.includes(id)) return;
+    const def = ACHIEVEMENTS.find((a) => a.id === id);
+    if (!def) return;
+    user.achievements.push(id);
+    user.xp += def.xpReward;
+    newlyUnlocked.push(id);
+  };
+  const total = user.wins + user.losses + user.draws;
+  if (user.wins >= 1) grant("first_win");
+  if (user.quizWins >= 3) grant("quiz_victor");
+  if (user.rpsWins >= 3) grant("rps_master");
+  if (user.winStreak >= 3) grant("streak_3");
+  if (total >= 10) grant("matches_10");
+  if (computeLevelFromXp(user.xp).level >= 5) grant("level_5");
+  const friendCount = db.friendships.filter((f) => f.userA === user.id || f.userB === user.id).length;
+  if (friendCount >= 1) grant("social_friend");
+  if (user.dailyStreak >= 3) grant("daily_3");
+  return newlyUnlocked;
+}
+function recordMatchResult(input) {
+  const xpByPlayer = {};
+  const unlockedByPlayer = {};
+  const applyFor = (uid, score, outcome) => {
+    if (uid === BOT_USER_ID) {
+      xpByPlayer[uid] = 0;
+      unlockedByPlayer[uid] = [];
+      return;
+    }
+    const u = db.users[uid];
+    if (!u) return;
+    const base = outcome === "win" ? input.isPractice ? 45 : 100 : outcome === "draw" ? input.isPractice ? 25 : 55 : input.isPractice ? 15 : 35;
+    const bonus = Math.min(35, Math.floor(score * (input.gameId === "quiz-battle" ? 0.05 : 6)));
+    const earned = base + bonus;
+    u.xp += earned;
+    if (!input.isPractice) {
+      if (outcome === "win") {
+        u.wins += 1;
+        u.winStreak += 1;
+        u.bestStreak = Math.max(u.bestStreak, u.winStreak);
+        if (input.gameId === "quiz-battle") u.quizWins += 1;
+        if (input.gameId === "rps") u.rpsWins += 1;
+      } else if (outcome === "loss") {
+        u.losses += 1;
+        u.winStreak = 0;
+      } else {
+        u.draws += 1;
+      }
+    }
+    u.lastSeen = Date.now();
+    xpByPlayer[uid] = earned;
+    unlockedByPlayer[uid] = checkAchievements(u);
+  };
+  const outA = input.isDraw ? "draw" : input.winnerId === input.playerA ? "win" : "loss";
+  const outB = input.isDraw ? "draw" : input.winnerId === input.playerB ? "win" : "loss";
+  applyFor(input.playerA, input.scoreA, outA);
+  applyFor(input.playerB, input.scoreB, outB);
+  db.matches.unshift({
+    id: crypto.randomUUID(),
+    gameId: input.gameId,
+    modeLabel: input.isPractice ? `${input.modeLabel} \xB7 Practice` : input.modeLabel,
+    playerA: input.playerA,
+    playerB: input.playerB,
+    playerBIsBot: input.playerB === BOT_USER_ID,
+    playerBMeta: input.playerB === BOT_USER_ID ? { username: "PracticeBot", playerId: "MV-BOT", avatarId: "prism" } : void 0,
+    scoreA: input.scoreA,
+    scoreB: input.scoreB,
+    winnerId: input.winnerId,
+    isDraw: input.isDraw,
+    xpA: xpByPlayer[input.playerA] ?? 0,
+    xpB: xpByPlayer[input.playerB] ?? 0,
+    playedAt: Date.now()
+  });
+  if (db.matches.length > 500) {
+    db.matches.length = 500;
+  }
+  scheduleSave();
+  return { xpByPlayer, unlockedByPlayer };
+}
+function recordPartyMatchResult(input) {
+  const xpByPlayer = {};
+  const unlockedByPlayer = {};
+  for (const uid of input.playerIds) {
+    if (uid.startsWith(BOT_USER_ID)) {
+      xpByPlayer[uid] = 0;
+      unlockedByPlayer[uid] = [];
+      continue;
+    }
+    const u = db.users[uid];
+    if (!u) continue;
+    const score = input.scores[uid] ?? 0;
+    const isWinner = !input.isDraw && input.winnerId === uid;
+    const base = isWinner ? input.isPractice ? 45 : 95 : input.isDraw ? 50 : input.isPractice ? 20 : 40;
+    const bonus = Math.min(45, Math.floor(score * 0.4));
+    const earned = base + bonus;
+    u.xp += earned;
+    if (!input.isPractice) {
+      if (isWinner) {
+        u.wins += 1;
+        u.winStreak += 1;
+        u.bestStreak = Math.max(u.bestStreak, u.winStreak);
+      } else if (input.isDraw) {
+        u.draws += 1;
+      } else {
+        u.losses += 1;
+        u.winStreak = 0;
+      }
+    }
+    u.lastSeen = Date.now();
+    xpByPlayer[uid] = earned;
+    unlockedByPlayer[uid] = checkAchievements(u);
+  }
+  scheduleSave();
+  return { xpByPlayer, unlockedByPlayer };
+}
+function getDailyRewardInfo(userId) {
+  const user = db.users[userId];
+  const today = utcDateKey();
+  const yesterday = utcDateKey(Date.now() - 864e5);
+  if (!user) {
+    return { canClaim: false, streak: 0, nextRewardXp: 50, rewardsSchedule: [] };
+  }
+  const alreadyClaimed = user.lastDailyClaimDate === today;
+  const continuedStreak = user.lastDailyClaimDate === yesterday ? user.dailyStreak : alreadyClaimed ? user.dailyStreak : 0;
+  const currentDay = alreadyClaimed ? Math.max(1, (continuedStreak - 1) % 7 + 1) : continuedStreak % 7 + 1;
+  const nextReward = DAILY_REWARD_SCHEDULE.find((r) => r.day === currentDay) ?? DAILY_REWARD_SCHEDULE[0];
+  return {
+    canClaim: !alreadyClaimed,
+    streak: alreadyClaimed ? user.dailyStreak : continuedStreak,
+    nextRewardXp: nextReward.xp,
+    rewardsSchedule: DAILY_REWARD_SCHEDULE.map((r) => ({
+      day: r.day,
+      xp: r.xp,
+      claimed: alreadyClaimed ? r.day <= currentDay : r.day < currentDay,
+      current: r.day === currentDay
+    }))
+  };
+}
+function claimDailyReward(userId) {
+  const user = db.users[userId];
+  if (!user) return { ok: false, error: "Account not found." };
+  const today = utcDateKey();
+  const yesterday = utcDateKey(Date.now() - 864e5);
+  if (user.lastDailyClaimDate === today) {
+    return { ok: false, error: "Daily reward already claimed today." };
+  }
+  user.dailyStreak = user.lastDailyClaimDate === yesterday ? user.dailyStreak + 1 : 1;
+  user.lastDailyClaimDate = today;
+  const daySlot = (user.dailyStreak - 1) % 7 + 1;
+  const reward = DAILY_REWARD_SCHEDULE.find((r) => r.day === daySlot) ?? DAILY_REWARD_SCHEDULE[0];
+  user.xp += reward.xp;
+  const unlocked = checkAchievements(user);
+  scheduleSave();
+  return {
+    ok: true,
+    xpEarned: reward.xp,
+    unlockedAchievements: unlocked,
+    info: getDailyRewardInfo(userId)
+  };
+}
+function areFriends(a, b) {
+  return db.friendships.some(
+    (f) => f.userA === a && f.userB === b || f.userA === b && f.userB === a
+  );
+}
+function searchPlayers(query, excludeUserId, presenceFn) {
+  const q = query.trim().toLowerCase();
+  const list = Object.values(db.users).filter((u) => u.id !== excludeUserId).filter((u) => {
+    if (!q) return true;
+    return u.usernameLower.includes(q) || u.playerId.toLowerCase().includes(q);
+  }).slice(0, 20);
+  return list.map((u) => {
+    const pub = toPublicUser(u.id, presenceFn);
+    if (!pub) return null;
+    let relation = "none";
+    if (areFriends(excludeUserId, u.id)) relation = "friend";
+    else if (db.friendRequests.some((r) => r.fromUserId === excludeUserId && r.toUserId === u.id)) relation = "pending_out";
+    else if (db.friendRequests.some((r) => r.fromUserId === u.id && r.toUserId === excludeUserId)) relation = "pending_in";
+    return { ...pub, relation };
+  }).filter((x) => Boolean(x));
+}
+function sendFriendRequest(fromUserId, toUserId) {
+  if (fromUserId === toUserId) return { ok: false, error: "You cannot add yourself." };
+  if (!db.users[toUserId]) return { ok: false, error: "Player not found." };
+  if (areFriends(fromUserId, toUserId)) return { ok: false, error: "Already friends." };
+  if (db.friendRequests.some((r) => r.fromUserId === fromUserId && r.toUserId === toUserId)) {
+    return { ok: false, error: "Friend request already sent." };
+  }
+  const reverse = db.friendRequests.find((r) => r.fromUserId === toUserId && r.toUserId === fromUserId);
+  if (reverse) {
+    return acceptFriendRequest(fromUserId, reverse.id);
+  }
+  db.friendRequests.push({
+    id: crypto.randomUUID(),
+    fromUserId,
+    toUserId,
+    createdAt: Date.now()
+  });
+  scheduleSave();
+  return { ok: true };
+}
+function acceptFriendRequest(userId, requestId) {
+  const idx = db.friendRequests.findIndex((r) => r.id === requestId && r.toUserId === userId);
+  if (idx === -1) return { ok: false, error: "Request not found." };
+  const req = db.friendRequests[idx];
+  db.friendRequests.splice(idx, 1);
+  if (!areFriends(req.fromUserId, req.toUserId)) {
+    db.friendships.push({ userA: req.fromUserId, userB: req.toUserId, createdAt: Date.now() });
+  }
+  const u1 = db.users[req.fromUserId];
+  const u2 = db.users[req.toUserId];
+  if (u1) checkAchievements(u1);
+  if (u2) checkAchievements(u2);
+  scheduleSave();
+  return { ok: true, friendId: req.fromUserId };
+}
+function declineFriendRequest(userId, requestId) {
+  const idx = db.friendRequests.findIndex((r) => r.id === requestId && r.toUserId === userId);
+  if (idx === -1) return false;
+  db.friendRequests.splice(idx, 1);
+  scheduleSave();
+  return true;
+}
+function removeFriend(userId, friendId) {
+  const before = db.friendships.length;
+  db.friendships = db.friendships.filter(
+    (f) => !(f.userA === userId && f.userB === friendId || f.userA === friendId && f.userB === userId)
+  );
+  if (db.friendships.length !== before) {
+    scheduleSave();
+    return true;
+  }
+  return false;
+}
+function getFriendsOverview(userId, presenceFn) {
+  const friendIds = db.friendships.filter((f) => f.userA === userId || f.userB === userId).map((f) => f.userA === userId ? f.userB : f.userA);
+  const friends = friendIds.map((fid) => toPublicUser(fid, presenceFn)).filter((u) => Boolean(u)).sort((a, b) => {
+    const rank = (s) => s === "in-match" ? 0 : s === "online" ? 1 : 2;
+    return rank(a.onlineStatus) - rank(b.onlineStatus) || b.level - a.level;
+  });
+  const incomingRequests = db.friendRequests.filter((r) => r.toUserId === userId).map((r) => {
+    const fromUser = toPublicUser(r.fromUserId, presenceFn);
+    if (!fromUser) return null;
+    return { id: r.id, fromUser, toUserId: r.toUserId, createdAt: r.createdAt };
+  }).filter((x) => Boolean(x));
+  const seen = /* @__PURE__ */ new Set();
+  const recentPlayers = [];
+  for (const m of db.matches) {
+    if (m.playerA !== userId && m.playerB !== userId) continue;
+    const oppId = m.playerA === userId ? m.playerB : m.playerA;
+    if (oppId === BOT_USER_ID || seen.has(oppId)) continue;
+    seen.add(oppId);
+    const opp = toPublicUser(oppId, presenceFn);
+    if (!opp) continue;
+    const lastResult = m.isDraw ? "draw" : m.winnerId === userId ? "win" : "loss";
+    recentPlayers.push({ user: opp, lastGameId: m.gameId, lastResult, playedAt: m.playedAt });
+    if (recentPlayers.length >= 10) break;
+  }
+  return { friends, incomingRequests, recentPlayers };
+}
+function getMatchHistory(userId) {
+  const results = [];
+  for (const m of db.matches) {
+    if (m.playerA !== userId && m.playerB !== userId) continue;
+    const isA = m.playerA === userId;
+    const oppId = isA ? m.playerB : m.playerA;
+    const opp = oppId === BOT_USER_ID ? { id: BOT_USER_ID, username: "PracticeBot", playerId: "MV-BOT", avatarId: "prism", isBot: true } : db.users[oppId] ? {
+      id: db.users[oppId].id,
+      username: db.users[oppId].username,
+      playerId: db.users[oppId].playerId,
+      avatarId: db.users[oppId].avatarId
+    } : { id: oppId, username: "Player", playerId: "MV-0000", avatarId: "owl" };
+    results.push({
+      id: m.id,
+      gameId: m.gameId,
+      opponent: opp,
+      myScore: isA ? m.scoreA : m.scoreB,
+      opponentScore: isA ? m.scoreB : m.scoreA,
+      result: m.isDraw ? "draw" : m.winnerId === userId ? "win" : "loss",
+      xpEarned: isA ? m.xpA : m.xpB,
+      modeLabel: m.modeLabel,
+      playedAt: m.playedAt
+    });
+    if (results.length >= 30) break;
+  }
+  return results;
+}
+function getLeaderboard(presenceFn, sortBy = "xp") {
+  const list = Object.values(db.users).filter((u) => !u.isGuest || u.wins + u.losses + u.draws > 0);
+  list.sort((a, b) => {
+    if (sortBy === "wins") return b.wins - a.wins || b.xp - a.xp;
+    if (sortBy === "quiz") return b.quizWins - a.quizWins || b.xp - a.xp;
+    if (sortBy === "rps") return b.rpsWins - a.rpsWins || b.xp - a.xp;
+    return b.xp - a.xp || b.wins - a.wins;
+  });
+  return list.slice(0, 50).map((u) => toPublicUser(u.id, presenceFn)).filter((u) => Boolean(u));
+}
+
+// server/games/quizBattle.ts
+var TOTAL_QUESTIONS = 7;
+var START_COUNTDOWN_MS = 2200;
+var QUESTION_DURATION_MS = 12e3;
+var REVEAL_DURATION_MS = 2400;
+function createQuizBattleSession(ctx) {
+  const questions = pickRandomQuestions(TOTAL_QUESTIONS);
+  const [pA, pB] = ctx.players;
+  const scores = { [pA]: 0, [pB]: 0 };
+  let phase = "starting";
+  let questionIndex = 0;
+  let phaseEndsAt = Date.now() + START_COUNTDOWN_MS;
+  let timer = null;
+  let botTimer = null;
+  let destroyed = false;
+  let currentAnswers = {};
+  let lastReveal = null;
+  let winnerId = null;
+  let isDraw = false;
+  let xpEarned = {};
+  let questionStartedAt = Date.now();
+  const clearTimers = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (botTimer) {
+      clearTimeout(botTimer);
+      botTimer = null;
+    }
+  };
+  const getStateFor = (_userId) => {
+    const q = questions[questionIndex];
+    return {
+      gameId: "quiz-battle",
+      phase,
+      questionIndex,
+      totalQuestions: questions.length,
+      currentQuestion: q && (phase === "question" || phase === "reveal") ? {
+        index: questionIndex,
+        category: q.category,
+        question: q.question,
+        options: [...q.options]
+      } : null,
+      phaseEndsAt,
+      serverTime: Date.now(),
+      scores: { ...scores },
+      answeredIds: Object.keys(currentAnswers),
+      lastReveal: phase === "reveal" ? lastReveal : null,
+      winnerId,
+      isDraw,
+      xpEarned: { ...xpEarned }
+    };
+  };
+  const broadcast = () => {
+    if (destroyed) return;
+    ctx.emitState(pA, getStateFor(pA));
+    ctx.emitState(pB, getStateFor(pB));
+  };
+  const finishMatch = () => {
+    clearTimers();
+    phase = "finished";
+    phaseEndsAt = 0;
+    if (scores[pA] === scores[pB]) {
+      isDraw = true;
+      winnerId = null;
+    } else {
+      isDraw = false;
+      winnerId = scores[pA] > scores[pB] ? pA : pB;
+    }
+    const res = ctx.onFinish({
+      scores: { ...scores },
+      winnerId,
+      isDraw,
+      modeLabel: `${questions.length} Questions`
+    });
+    xpEarned = res.xpEarned;
+    broadcast();
+  };
+  const revealQuestion = () => {
+    if (destroyed || phase !== "question") return;
+    clearTimers();
+    const q = questions[questionIndex];
+    const answers = {};
+    for (const pid of ctx.players) {
+      const submitted = currentAnswers[pid];
+      if (!submitted) {
+        answers[pid] = { optionIndex: null, points: 0, timeMs: QUESTION_DURATION_MS };
+      } else {
+        const isCorrect = submitted.optionIndex === q.correctIndex;
+        const speedBonus = isCorrect ? Math.max(0, Math.round((QUESTION_DURATION_MS - submitted.timeMs) / QUESTION_DURATION_MS * 50)) : 0;
+        const pts = isCorrect ? 100 + speedBonus : 0;
+        scores[pid] = (scores[pid] ?? 0) + pts;
+        answers[pid] = { optionIndex: submitted.optionIndex, points: pts, timeMs: submitted.timeMs };
+      }
+    }
+    lastReveal = {
+      questionIndex,
+      correctIndex: q.correctIndex,
+      answers
+    };
+    phase = "reveal";
+    phaseEndsAt = Date.now() + REVEAL_DURATION_MS;
+    broadcast();
+    timer = setTimeout(() => {
+      if (destroyed) return;
+      if (questionIndex + 1 >= questions.length) {
+        finishMatch();
+      } else {
+        questionIndex += 1;
+        beginQuestion();
+      }
+    }, REVEAL_DURATION_MS);
+  };
+  const scheduleBotAnswer = () => {
+    if (!ctx.isPractice || !ctx.players.includes(BOT_USER_ID)) return;
+    const delay = 1800 + Math.floor(Math.random() * 4200);
+    botTimer = setTimeout(() => {
+      if (destroyed || phase !== "question") return;
+      const q = questions[questionIndex];
+      const willBeRight = Math.random() < 0.72;
+      let choice = q.correctIndex;
+      if (!willBeRight) {
+        const wrongOptions = [0, 1, 2, 3].filter((i) => i !== q.correctIndex);
+        choice = wrongOptions[Math.floor(Math.random() * wrongOptions.length)];
+      }
+      handleAction(BOT_USER_ID, { kind: "answer", questionIndex, optionIndex: choice });
+    }, delay);
+  };
+  const beginQuestion = () => {
+    if (destroyed) return;
+    clearTimers();
+    currentAnswers = {};
+    lastReveal = null;
+    phase = "question";
+    questionStartedAt = Date.now();
+    phaseEndsAt = questionStartedAt + QUESTION_DURATION_MS;
+    broadcast();
+    scheduleBotAnswer();
+    timer = setTimeout(() => {
+      revealQuestion();
+    }, QUESTION_DURATION_MS);
+  };
+  const handleAction = (userId, action) => {
+    if (destroyed || phase !== "question") return;
+    if (action.kind !== "answer") return;
+    if (!ctx.players.includes(userId)) return;
+    if (currentAnswers[userId]) return;
+    if (action.questionIndex !== questionIndex) return;
+    const opt = action.optionIndex;
+    if (typeof opt !== "number" || !Number.isInteger(opt) || opt < 0 || opt > 3) return;
+    const elapsed = Math.min(QUESTION_DURATION_MS, Math.max(0, Date.now() - questionStartedAt));
+    currentAnswers[userId] = { optionIndex: opt, timeMs: elapsed };
+    broadcast();
+    if (currentAnswers[pA] && currentAnswers[pB]) {
+      revealQuestion();
+    }
+  };
+  return {
+    gameId: "quiz-battle",
+    start() {
+      phase = "starting";
+      phaseEndsAt = Date.now() + START_COUNTDOWN_MS;
+      broadcast();
+      timer = setTimeout(() => {
+        beginQuestion();
+      }, START_COUNTDOWN_MS);
+    },
+    handleAction,
+    getStateFor,
+    forfeit(disconnectedUserId) {
+      clearTimers();
+      phase = "finished";
+      isDraw = false;
+      winnerId = disconnectedUserId === pA ? pB : pA;
+      const result = {
+        scores: { ...scores },
+        winnerId,
+        isDraw: false,
+        modeLabel: `${questions.length} Questions`
+      };
+      const res = ctx.onFinish(result);
+      xpEarned = res.xpEarned;
+      broadcast();
+      return result;
+    },
+    destroy() {
+      destroyed = true;
+      clearTimers();
+    }
+  };
+}
+
+// server/games/rps.ts
+var VALID_CHOICES = ["rock", "paper", "scissors"];
+var START_COUNTDOWN_MS2 = 2e3;
+var ROUND_CHOOSE_MS = 12e3;
+var REVEAL_DURATION_MS2 = 2600;
+function beats(a, b) {
+  return a === "rock" && b === "scissors" || a === "paper" && b === "rock" || a === "scissors" && b === "paper";
+}
+function createRpsSession(ctx) {
+  const [pA, pB] = ctx.players;
+  const targetWins = ctx.bestOf === 5 ? 3 : 2;
+  const scores = { [pA]: 0, [pB]: 0 };
+  let phase = "starting";
+  let round = 1;
+  let phaseEndsAt = Date.now() + START_COUNTDOWN_MS2;
+  let timer = null;
+  let botTimer = null;
+  let destroyed = false;
+  let secretChoices = {};
+  let lastReveal = null;
+  const history = [];
+  let winnerId = null;
+  let isDraw = false;
+  let xpEarned = {};
+  const clearTimers = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (botTimer) {
+      clearTimeout(botTimer);
+      botTimer = null;
+    }
+  };
+  const getStateFor = (userId) => ({
+    gameId: "rps",
+    phase,
+    bestOf: ctx.bestOf,
+    targetWins,
+    round,
+    phaseEndsAt,
+    serverTime: Date.now(),
+    scores: { ...scores },
+    lockedInIds: Object.keys(secretChoices),
+    myChoice: secretChoices[userId] ?? null,
+    lastReveal: phase === "reveal" || phase === "finished" ? lastReveal : null,
+    history: [...history],
+    winnerId,
+    isDraw,
+    xpEarned: { ...xpEarned }
+  });
+  const broadcast = () => {
+    if (destroyed) return;
+    ctx.emitState(pA, getStateFor(pA));
+    ctx.emitState(pB, getStateFor(pB));
+  };
+  const finishMatch = () => {
+    clearTimers();
+    phase = "finished";
+    phaseEndsAt = 0;
+    if (scores[pA] === scores[pB]) {
+      isDraw = true;
+      winnerId = null;
+    } else {
+      isDraw = false;
+      winnerId = scores[pA] > scores[pB] ? pA : pB;
+    }
+    const res = ctx.onFinish({
+      scores: { ...scores },
+      winnerId,
+      isDraw,
+      modeLabel: `Best of ${ctx.bestOf}`
+    });
+    xpEarned = res.xpEarned;
+    broadcast();
+  };
+  const revealRound = () => {
+    if (destroyed || phase !== "choosing") return;
+    clearTimers();
+    const cA = secretChoices[pA] ?? null;
+    const cB = secretChoices[pB] ?? null;
+    let roundWinner = null;
+    let isTie = false;
+    if (cA && !cB) {
+      roundWinner = pA;
+    } else if (cB && !cA) {
+      roundWinner = pB;
+    } else if (!cA && !cB) {
+      isTie = true;
+    } else if (cA === cB) {
+      isTie = true;
+    } else if (beats(cA, cB)) {
+      roundWinner = pA;
+    } else {
+      roundWinner = pB;
+    }
+    if (roundWinner) {
+      scores[roundWinner] = (scores[roundWinner] ?? 0) + 1;
+    }
+    const reveal = {
+      round,
+      choices: { [pA]: cA, [pB]: cB },
+      winnerId: roundWinner,
+      isTie
+    };
+    lastReveal = reveal;
+    history.push(reveal);
+    phase = "reveal";
+    phaseEndsAt = Date.now() + REVEAL_DURATION_MS2;
+    broadcast();
+    timer = setTimeout(() => {
+      if (destroyed) return;
+      if (scores[pA] >= targetWins || scores[pB] >= targetWins) {
+        finishMatch();
+      } else {
+        round += 1;
+        beginRound();
+      }
+    }, REVEAL_DURATION_MS2);
+  };
+  const scheduleBotChoice = () => {
+    if (!ctx.isPractice || !ctx.players.includes(BOT_USER_ID)) return;
+    const delay = 1e3 + Math.floor(Math.random() * 2e3);
+    botTimer = setTimeout(() => {
+      if (destroyed || phase !== "choosing") return;
+      const pick = VALID_CHOICES[Math.floor(Math.random() * VALID_CHOICES.length)];
+      handleAction(BOT_USER_ID, { kind: "rps", round, choice: pick });
+    }, delay);
+  };
+  const beginRound = () => {
+    if (destroyed) return;
+    clearTimers();
+    secretChoices = {};
+    phase = "choosing";
+    phaseEndsAt = Date.now() + ROUND_CHOOSE_MS;
+    broadcast();
+    scheduleBotChoice();
+    timer = setTimeout(() => {
+      revealRound();
+    }, ROUND_CHOOSE_MS);
+  };
+  const handleAction = (userId, action) => {
+    if (destroyed || phase !== "choosing") return;
+    if (action.kind !== "rps") return;
+    if (!ctx.players.includes(userId)) return;
+    if (action.round !== round) return;
+    if (secretChoices[userId]) return;
+    if (typeof action.choice !== "string" || !VALID_CHOICES.includes(action.choice)) return;
+    secretChoices[userId] = action.choice;
+    broadcast();
+    if (secretChoices[pA] && secretChoices[pB]) {
+      revealRound();
+    }
+  };
+  return {
+    gameId: "rps",
+    start() {
+      phase = "starting";
+      phaseEndsAt = Date.now() + START_COUNTDOWN_MS2;
+      broadcast();
+      timer = setTimeout(() => {
+        beginRound();
+      }, START_COUNTDOWN_MS2);
+    },
+    handleAction,
+    getStateFor,
+    forfeit(disconnectedUserId) {
+      clearTimers();
+      phase = "finished";
+      isDraw = false;
+      winnerId = disconnectedUserId === pA ? pB : pA;
+      const result = {
+        scores: { ...scores },
+        winnerId,
+        isDraw: false,
+        modeLabel: `Best of ${ctx.bestOf}`
+      };
+      const res = ctx.onFinish(result);
+      xpEarned = res.xpEarned;
+      broadcast();
+      return result;
+    },
+    destroy() {
+      destroyed = true;
+      clearTimers();
+    }
+  };
+}
+
+// server/games/truthOrDare.ts
+import crypto2 from "node:crypto";
+
+// server/truthOrDarePrompts.ts
+var TOD_PROMPT_BANK = [
+  // FUNNY - Truth
+  { id: "t_fun_1", type: "truth", category: "funny", text: "What is the funniest misunderstanding you have ever been part of?" },
+  { id: "t_fun_2", type: "truth", category: "funny", text: "If you could only eat one weird food combination for a week, what would it be?" },
+  { id: "t_fun_3", type: "truth", category: "funny", text: "What is the most embarrassing autocorrect text you accidentally sent?" },
+  { id: "t_fun_4", type: "truth", category: "funny", text: "Which cartoon or movie character do you secretly relate to the most?" },
+  { id: "t_fun_5", type: "truth", category: "funny", text: "What is a silly habit you still have when nobody is watching?" },
+  { id: "t_fun_6", type: "truth", category: "funny", text: "What is the worst haircut or outfit phase you ever went through?" },
+  // FUNNY - Dare
+  { id: "d_fun_1", type: "dare", category: "funny", text: "Speak in a dramatic movie trailer voice until your next turn." },
+  { id: "d_fun_2", type: "dare", category: "funny", text: "Send a funny one-word reply using only emojis in chat for this round." },
+  { id: "d_fun_3", type: "dare", category: "funny", text: "Invent a brand-new catchy slogan for a boring household item like a spoon." },
+  { id: "d_fun_4", type: "dare", category: "funny", text: "Imitate a famous cartoon laugh or animal sound right now." },
+  { id: "d_fun_5", type: "dare", category: "funny", text: "Give an Oscar acceptance speech thanking your phone charger." },
+  { id: "d_fun_6", type: "dare", category: "funny", text: "Tell the group your best (or worst) dad joke with total confidence." },
+  // FRIENDSHIP - Truth
+  { id: "t_fri_1", type: "truth", category: "friendship", text: "What quality do you appreciate most in a close friend?" },
+  { id: "t_fri_2", type: "truth", category: "friendship", text: "Who in this group would you pick first to survive a deserted island?" },
+  { id: "t_fri_3", type: "truth", category: "friendship", text: "What is one unforgettable memory you have with a friend?" },
+  { id: "t_fri_4", type: "truth", category: "friendship", text: "Who is most likely to arrive 30 minutes late and still bring snacks?" },
+  { id: "t_fri_5", type: "truth", category: "friendship", text: "What is the nicest unexpected thing a friend has ever done for you?" },
+  { id: "t_fri_6", type: "truth", category: "friendship", text: "If your friend group started a band, what would the band name be?" },
+  // FRIENDSHIP - Dare
+  { id: "d_fri_1", type: "dare", category: "friendship", text: "Give a genuine compliment to the player sitting above you in the list." },
+  { id: "d_fri_2", type: "dare", category: "friendship", text: "Give every player in the room a cool superhero nickname." },
+  { id: "d_fri_3", type: "dare", category: "friendship", text: "Send a quick appreciative message to a friend outside this game." },
+  { id: "d_fri_4", type: "dare", category: "friendship", text: "Describe your dream group trip destination and convince everyone to join." },
+  { id: "d_fri_5", type: "dare", category: "friendship", text: "Say one thing you admire about the player who spun the wheel before you." },
+  { id: "d_fri_6", type: "dare", category: "friendship", text: "Pick two players and cast them in a buddy-comedy movie plot." },
+  // CHALLENGE - Truth
+  { id: "t_cha_1", type: "truth", category: "challenge", text: "What is a skill you have always wanted to master but never started?" },
+  { id: "t_cha_2", type: "truth", category: "challenge", text: "What is the hardest goal you pushed yourself to finish recently?" },
+  { id: "t_cha_3", type: "truth", category: "challenge", text: "What is a popular opinion you strongly disagree with?" },
+  { id: "t_cha_4", type: "truth", category: "challenge", text: "If you had to give up your phone or music for a full week, which stays?" },
+  { id: "t_cha_5", type: "truth", category: "challenge", text: "What is the biggest risk you took that paid off?" },
+  { id: "t_cha_6", type: "truth", category: "challenge", text: "What is one rule you think every school or workplace should add?" },
+  // CHALLENGE - Dare
+  { id: "d_cha_1", type: "dare", category: "challenge", text: "Do 12 quick jumping jacks or desk stretches before clicking Complete." },
+  { id: "d_cha_2", type: "dare", category: "challenge", text: "Name 5 countries that start with the letter S in under 10 seconds." },
+  { id: "d_cha_3", type: "dare", category: "challenge", text: "Recite the alphabet backwards from Z to M without checking." },
+  { id: "d_cha_4", type: "dare", category: "challenge", text: "Balance a book or pillow on your head for 15 seconds straight." },
+  { id: "d_cha_5", type: "dare", category: "challenge", text: "Say a tongue twister three times fast without tripping over a word." },
+  { id: "d_cha_6", type: "dare", category: "challenge", text: "Spell your full username backwards out loud." },
+  // PERSONAL - Truth
+  { id: "t_per_1", type: "truth", category: "personal", text: "What song instantly boosts your mood no matter what kind of day you had?" },
+  { id: "t_per_2", type: "truth", category: "personal", text: "What is a small daily moment that makes you genuinely happy?" },
+  { id: "t_per_3", type: "truth", category: "personal", text: "What is one lesson you learned the hard way that changed you?" },
+  { id: "t_per_4", type: "truth", category: "personal", text: "What country or city is at the very top of your travel bucket list?" },
+  { id: "t_per_5", type: "truth", category: "personal", text: "What is a dream you hope to achieve within the next three years?" },
+  { id: "t_per_6", type: "truth", category: "personal", text: "Who is someone in your life who inspires you the most?" },
+  // PERSONAL - Dare
+  { id: "d_per_1", type: "dare", category: "personal", text: "Share the most recent photo description or song you saved on your phone." },
+  { id: "d_per_2", type: "dare", category: "personal", text: "Name three things you are genuinely grateful for right now." },
+  { id: "d_per_3", type: "dare", category: "personal", text: "Share a piece of advice you would give your younger self." },
+  { id: "d_per_4", type: "dare", category: "personal", text: "Describe your ideal calm weekend morning in three sentences." },
+  { id: "d_per_5", type: "dare", category: "personal", text: "Reveal a hidden talent or hobby most people here do not know about." },
+  { id: "d_per_6", type: "dare", category: "personal", text: "Pick a movie that changed how you think and pitch it in one line." },
+  // EXTREME (Safe, bold & appropriate) - Truth
+  { id: "t_ext_1", type: "truth", category: "extreme", text: "What is the boldest thing you have ever volunteered to do in front of a crowd?" },
+  { id: "t_ext_2", type: "truth", category: "extreme", text: "If you had to live without social media for 90 days, what would break you first?" },
+  { id: "t_ext_3", type: "truth", category: "extreme", text: "What is the wildest harmless prank you ever witnessed or pulled off?" },
+  { id: "t_ext_4", type: "truth", category: "extreme", text: "What is a hot take about gaming or movies that always starts a debate?" },
+  { id: "t_ext_5", type: "truth", category: "extreme", text: "Would you sky-dive tomorrow for free if a friend jumped right after you?" },
+  { id: "t_ext_6", type: "truth", category: "extreme", text: "What is the longest streak you ever stayed awake for, and why?" },
+  // EXTREME (Safe, bold & appropriate) - Dare
+  { id: "d_ext_1", type: "dare", category: "extreme", text: "Hold a confident plank or wall-sit for 30 seconds right now." },
+  { id: "d_ext_2", type: "dare", category: "extreme", text: "Freestyle a 4-line hype rap about the player currently in 1st place." },
+  { id: "d_ext_3", type: "dare", category: "extreme", text: "Sing the chorus of your favorite song loudly with zero hesitation." },
+  { id: "d_ext_4", type: "dare", category: "extreme", text: "Let the group choose a bold avatar change for you until next match." },
+  { id: "d_ext_5", type: "dare", category: "extreme", text: "Talk like a sports commentator narrating every move in this game for 2 turns." },
+  { id: "d_ext_6", type: "dare", category: "extreme", text: "Do your best slow-motion action-hero entrance across the room." }
+];
+
+// server/games/truthOrDare.ts
+var VALID_CATEGORIES = ["all", "funny", "friendship", "challenge", "personal", "extreme"];
+var VALID_PROMPT_CATEGORIES = ["funny", "friendship", "challenge", "personal", "extreme"];
+var VALID_CHOICES2 = ["truth", "dare"];
+var VALID_OUTCOMES = ["completed", "skipped", "passed"];
+var SPIN_DURATION_MS = 4200;
+var TURN_RESULT_MS = 2200;
+function isBotId(id) {
+  return id.startsWith("__miniverse_practice_ai");
+}
+function createTruthOrDareSession(ctx) {
+  const playerIds = [...ctx.players];
+  const hostId = ctx.hostId || playerIds[0];
+  const maxTurns = Math.min(16, Math.max(6, playerIds.length * 2 + 2));
+  const playerStats = {};
+  for (const pid of playerIds) {
+    playerStats[pid] = { score: 0, truths: 0, dares: 0, skipped: 0, passed: 0, turns: 0 };
+  }
+  let phase = "idle";
+  let turn = 1;
+  let spinnerPlayerId = playerIds[0];
+  let selectedPlayerId = null;
+  let spinAngle = 0;
+  let spinNonce = 0;
+  let selectedCategory = "all";
+  let selectedChoice = null;
+  let currentPrompt = null;
+  let lastOutcome = null;
+  let lastPoints = 0;
+  let phaseEndsAt = 0;
+  let winnerId = null;
+  let isDraw = false;
+  let xpEarned = {};
+  const customPrompts = [];
+  const usedPromptIds = /* @__PURE__ */ new Set();
+  const history = [];
+  const lastPickedQueue = [];
+  let timer = null;
+  let botTimer = null;
+  let destroyed = false;
+  const clearTimers = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (botTimer) {
+      clearTimeout(botTimer);
+      botTimer = null;
+    }
+  };
+  const getPlayerName = (pid) => {
+    return ctx.playerNames?.[pid] || "Player";
+  };
+  const getState = () => ({
+    gameId: "truth-or-dare",
+    phase,
+    turn,
+    maxTurns,
+    selectedPlayerId,
+    spinnerPlayerId,
+    spinAngle,
+    spinNonce,
+    selectedCategory,
+    selectedChoice,
+    currentPrompt,
+    lastOutcome,
+    lastPoints,
+    playerStats: Object.fromEntries(
+      Object.entries(playerStats).map(([k, v]) => [k, { ...v }])
+    ),
+    customPromptsCount: customPrompts.length,
+    customPrompts: customPrompts.slice(-20),
+    history: history.slice(0, 12),
+    winnerId,
+    isDraw,
+    xpEarned: { ...xpEarned },
+    serverTime: Date.now(),
+    phaseEndsAt
+  });
+  const broadcast = () => {
+    if (destroyed) return;
+    const state = getState();
+    for (const pid of playerIds) {
+      if (!isBotId(pid)) {
+        ctx.emitState(pid, state);
+      }
+    }
+  };
+  const computeScores = () => {
+    const out = {};
+    for (const pid of playerIds) {
+      out[pid] = playerStats[pid]?.score ?? 0;
+    }
+    return out;
+  };
+  const pickPrompt = (choice) => {
+    const allPool = [
+      ...customPrompts,
+      ...TOD_PROMPT_BANK.map((p) => ({ ...p, isCustom: false }))
+    ];
+    let filtered = allPool.filter(
+      (p) => p.type === choice && (selectedCategory === "all" || p.category === selectedCategory)
+    );
+    if (filtered.length === 0) {
+      filtered = allPool.filter((p) => p.type === choice);
+    }
+    let fresh = filtered.filter((p) => !usedPromptIds.has(p.id));
+    if (fresh.length === 0) {
+      for (const p of filtered) usedPromptIds.delete(p.id);
+      fresh = filtered;
+    }
+    const chosen = fresh[Math.floor(Math.random() * fresh.length)];
+    usedPromptIds.add(chosen.id);
+    return chosen;
+  };
+  const finishMatch = () => {
+    clearTimers();
+    phase = "finished";
+    phaseEndsAt = 0;
+    const scores = computeScores();
+    const sorted = [...playerIds].sort((a, b) => (scores[b] ?? 0) - (scores[a] ?? 0));
+    const topScore = scores[sorted[0]] ?? 0;
+    const secondScore = sorted.length > 1 ? scores[sorted[1]] ?? 0 : -1;
+    if (sorted.length > 1 && topScore === secondScore) {
+      isDraw = true;
+      winnerId = null;
+    } else {
+      isDraw = false;
+      winnerId = sorted[0] ?? null;
+    }
+    const res = ctx.onFinish({
+      scores,
+      winnerId,
+      isDraw,
+      modeLabel: `${playerIds.length} Players \xB7 Party`
+    });
+    xpEarned = res.xpEarned;
+    broadcast();
+  };
+  const scheduleBotIfNeeded = () => {
+    if (!ctx.isPractice || destroyed) return;
+    if (phase === "choose" && selectedPlayerId && isBotId(selectedPlayerId)) {
+      botTimer = setTimeout(() => {
+        if (destroyed || phase !== "choose" || !selectedPlayerId) return;
+        const pick = Math.random() < 0.5 ? "truth" : "dare";
+        handleChoose(selectedPlayerId, pick);
+      }, 1500);
+    } else if (phase === "challenge" && selectedPlayerId && isBotId(selectedPlayerId)) {
+      botTimer = setTimeout(() => {
+        if (destroyed || phase !== "challenge" || !selectedPlayerId) return;
+        const outcome = Math.random() < 0.8 ? "completed" : "skipped";
+        handleResolve(selectedPlayerId, outcome);
+      }, 2400);
+    }
+  };
+  const performSpin = () => {
+    if (destroyed || phase !== "idle") return;
+    clearTimers();
+    const eligible = playerIds.length > 1 && lastPickedQueue.length > 0 ? playerIds.filter((id) => id !== lastPickedQueue[lastPickedQueue.length - 1]) : playerIds;
+    const pool = eligible.length > 0 ? eligible : playerIds;
+    const chosenId = pool[Math.floor(Math.random() * pool.length)];
+    const chosenIndex = playerIds.indexOf(chosenId);
+    lastPickedQueue.push(chosenId);
+    if (lastPickedQueue.length > 3) lastPickedQueue.shift();
+    const segAngle = 360 / playerIds.length;
+    const jitter = (Math.random() - 0.5) * (segAngle * 0.45);
+    const desiredMod = (360 - (chosenIndex * segAngle + segAngle / 2 + jitter) % 360 + 360) % 360;
+    const currentMod = (spinAngle % 360 + 360) % 360;
+    const delta = (desiredMod - currentMod + 360) % 360;
+    const extraSpins = 5 + Math.floor(Math.random() * 2);
+    spinAngle = spinAngle + extraSpins * 360 + delta;
+    spinNonce += 1;
+    selectedPlayerId = chosenId;
+    selectedChoice = null;
+    currentPrompt = null;
+    lastOutcome = null;
+    lastPoints = 0;
+    phase = "spinning";
+    phaseEndsAt = Date.now() + SPIN_DURATION_MS;
+    broadcast();
+    timer = setTimeout(() => {
+      if (destroyed) return;
+      phase = "choose";
+      phaseEndsAt = 0;
+      broadcast();
+      scheduleBotIfNeeded();
+    }, SPIN_DURATION_MS);
+  };
+  const handleChoose = (userId, choice) => {
+    if (destroyed || phase !== "choose") return;
+    if (userId !== selectedPlayerId) return;
+    if (!VALID_CHOICES2.includes(choice)) return;
+    clearTimers();
+    selectedChoice = choice;
+    currentPrompt = pickPrompt(choice);
+    phase = "challenge";
+    phaseEndsAt = 0;
+    broadcast();
+    scheduleBotIfNeeded();
+  };
+  const handleResolve = (userId, outcome) => {
+    if (destroyed || phase !== "challenge") return;
+    if (userId !== selectedPlayerId && userId !== hostId) return;
+    if (!VALID_OUTCOMES.includes(outcome) || !selectedPlayerId || !selectedChoice || !currentPrompt) return;
+    clearTimers();
+    const stats = playerStats[selectedPlayerId];
+    let pts = 0;
+    if (stats) {
+      stats.turns += 1;
+      if (outcome === "completed") {
+        pts = selectedChoice === "dare" ? 25 : 15;
+        stats.score += pts;
+        if (selectedChoice === "dare") stats.dares += 1;
+        else stats.truths += 1;
+      } else if (outcome === "skipped") {
+        stats.skipped += 1;
+      } else {
+        stats.passed += 1;
+      }
+    }
+    lastOutcome = outcome;
+    lastPoints = pts;
+    history.unshift({
+      turn,
+      playerId: selectedPlayerId,
+      playerName: getPlayerName(selectedPlayerId),
+      choice: selectedChoice,
+      category: currentPrompt.category,
+      promptText: currentPrompt.text,
+      outcome,
+      points: pts
+    });
+    if (history.length > 25) history.length = 25;
+    phase = "turn_result";
+    phaseEndsAt = Date.now() + TURN_RESULT_MS;
+    broadcast();
+    timer = setTimeout(() => {
+      if (destroyed) return;
+      if (turn >= maxTurns) {
+        finishMatch();
+      } else {
+        turn += 1;
+        const prevIdx = playerIds.indexOf(selectedPlayerId);
+        spinnerPlayerId = playerIds[(prevIdx + 1) % playerIds.length];
+        if (isBotId(spinnerPlayerId)) {
+          const firstHuman = playerIds.find((id) => !isBotId(id));
+          if (firstHuman) spinnerPlayerId = firstHuman;
+        }
+        selectedPlayerId = null;
+        selectedChoice = null;
+        currentPrompt = null;
+        phase = "idle";
+        phaseEndsAt = 0;
+        broadcast();
+      }
+    }, TURN_RESULT_MS);
+  };
+  const handleAction = (userId, action) => {
+    if (destroyed) return;
+    if (!playerIds.includes(userId)) return;
+    switch (action.kind) {
+      case "tod_spin":
+        if (phase === "idle" && (userId === spinnerPlayerId || userId === hostId)) {
+          performSpin();
+        }
+        break;
+      case "tod_set_category": {
+        const cat = action.category;
+        if (typeof cat === "string" && VALID_CATEGORIES.includes(cat)) {
+          selectedCategory = cat;
+          broadcast();
+        }
+        break;
+      }
+      case "tod_choose": {
+        if (typeof action.choice === "string" && VALID_CHOICES2.includes(action.choice)) {
+          handleChoose(userId, action.choice);
+        }
+        break;
+      }
+      case "tod_resolve": {
+        if (typeof action.outcome === "string" && VALID_OUTCOMES.includes(action.outcome)) {
+          handleResolve(userId, action.outcome);
+        }
+        break;
+      }
+      case "tod_add_prompt": {
+        const pType = action.promptType;
+        const pCat = action.category;
+        const rawText = typeof action.text === "string" ? action.text.trim().slice(0, 180) : "";
+        if (rawText.length >= 6 && typeof pType === "string" && VALID_CHOICES2.includes(pType) && typeof pCat === "string" && VALID_PROMPT_CATEGORIES.includes(pCat)) {
+          if (customPrompts.length < 40) {
+            customPrompts.push({
+              id: `custom_${crypto2.randomUUID()}`,
+              type: pType,
+              category: pCat,
+              text: rawText,
+              isCustom: true,
+              addedBy: getPlayerName(userId)
+            });
+            broadcast();
+          }
+        }
+        break;
+      }
+      case "tod_reaction": {
+        const emoji = typeof action.emoji === "string" ? action.emoji : "";
+        if (TOD_REACTIONS.includes(emoji) && ctx.emitReaction) {
+          ctx.emitReaction(emoji, userId, getPlayerName(userId));
+        }
+        break;
+      }
+      case "tod_end_game": {
+        if (userId === hostId && phase !== "finished") {
+          finishMatch();
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  };
+  return {
+    gameId: "truth-or-dare",
+    start() {
+      phase = "idle";
+      turn = 1;
+      spinnerPlayerId = playerIds.find((id) => !isBotId(id)) ?? playerIds[0];
+      broadcast();
+    },
+    handleAction,
+    getStateFor() {
+      return getState();
+    },
+    forfeit(_disconnectedUserId) {
+      return {
+        scores: computeScores(),
+        winnerId,
+        isDraw,
+        modeLabel: `${playerIds.length} Players \xB7 Party`
+      };
+    },
+    destroy() {
+      destroyed = true;
+      clearTimers();
+    }
+  };
+}
+
+// server/games/index.ts
+var GAME_SESSION_FACTORIES = {
+  "quiz-battle": createQuizBattleSession,
+  rps: createRpsSession,
+  "truth-or-dare": createTruthOrDareSession
+};
+function isValidGameId(value) {
+  return value === "quiz-battle" || value === "rps" || value === "truth-or-dare";
+}
+
+// server/multiplayer.ts
+var DISCONNECT_GRACE_MS = 15e3;
+var ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function generateRoomCode(existing) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    let code = "";
+    for (let i = 0; i < 6; i += 1) {
+      code += ROOM_ALPHABET[Math.floor(Math.random() * ROOM_ALPHABET.length)];
+    }
+    if (!existing.has(code)) return code;
+  }
+  return crypto3.randomBytes(3).toString("hex").toUpperCase();
+}
+function parseCookies(header) {
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+var MultiplayerHub = class {
+  constructor(httpServer) {
+    this.socketsByUser = /* @__PURE__ */ new Map();
+    this.userBySocket = /* @__PURE__ */ new Map();
+    this.rooms = /* @__PURE__ */ new Map();
+    this.roomCodeByUser = /* @__PURE__ */ new Map();
+    this.queue = /* @__PURE__ */ new Map();
+    this.invites = /* @__PURE__ */ new Map();
+    this.disconnectTimers = /* @__PURE__ */ new Map();
+    this.getPresence = (userId) => {
+      if (userId === BOT_USER_ID) return { status: "online", activeGame: null };
+      const socks = this.socketsByUser.get(userId);
+      if (!socks || socks.size === 0) return { status: "offline", activeGame: null };
+      const code = this.roomCodeByUser.get(userId);
+      if (code) {
+        const room = this.rooms.get(code);
+        if (room && (room.status === "playing" || room.status === "starting")) {
+          return { status: "in-match", activeGame: room.gameId };
+        }
+      }
+      return { status: "online", activeGame: null };
+    };
+    this.wss = new WebSocketServer({ server: httpServer, path: "/ws" });
+    this.wss.on("connection", (ws, req) => this.handleConnection(ws, req.headers.cookie));
+    setInterval(() => {
+      for (const ticket of this.queue.values()) {
+        const elapsedSec = Math.floor((Date.now() - ticket.joinedAt) / 1e3);
+        this.sendToUser(ticket.userId, {
+          type: "queue:status",
+          searching: true,
+          gameId: ticket.gameId,
+          bestOf: ticket.bestOf,
+          elapsedSec
+        });
+      }
+    }, 1e3);
+  }
+  getPresenceCounts() {
+    const onlineCount = this.socketsByUser.size;
+    let inMatchCount = 0;
+    for (const uid of this.socketsByUser.keys()) {
+      if (this.getPresence(uid).status === "in-match") inMatchCount += 1;
+    }
+    return { onlineCount, inMatchCount };
+  }
+  maxPlayersForGame(gameId) {
+    return gameId === "truth-or-dare" ? 8 : 2;
+  }
+  getPublicRooms() {
+    return [...this.rooms.values()].filter(
+      (r) => !r.isPrivate && !r.isPractice && r.status === "waiting" && r.players.length < this.maxPlayersForGame(r.gameId)
+    ).sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map((r) => this.toRoomPublic(r));
+  }
+  notifyFriendsChanged(userIds) {
+    for (const uid of userIds) {
+      this.sendToUser(uid, { type: "friends:changed" });
+    }
+  }
+  toRoomPublic(room) {
+    return {
+      code: room.code,
+      gameId: room.gameId,
+      hostId: room.hostId,
+      isPrivate: room.isPrivate,
+      bestOf: room.bestOf,
+      maxPlayers: this.maxPlayersForGame(room.gameId),
+      status: room.status,
+      players: room.players.map((p) => ({ ...p })),
+      createdAt: room.createdAt,
+      isPractice: room.isPractice
+    };
+  }
+  send(ws, msg) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  }
+  sendToUser(userId, msg) {
+    if (userId.startsWith(BOT_USER_ID)) return;
+    const set = this.socketsByUser.get(userId);
+    if (!set) return;
+    const raw = JSON.stringify(msg);
+    for (const ws of set) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(raw);
+      }
+    }
+  }
+  broadcastAll(msg) {
+    const raw = JSON.stringify(msg);
+    for (const set of this.socketsByUser.values()) {
+      for (const ws of set) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(raw);
+        }
+      }
+    }
+  }
+  broadcastPresenceStats() {
+    const counts = this.getPresenceCounts();
+    this.broadcastAll({ type: "presence:stats", ...counts });
+  }
+  broadcastUserPresence(userId) {
+    const p = this.getPresence(userId);
+    this.broadcastAll({
+      type: "presence:update",
+      userId,
+      onlineStatus: p.status,
+      activeGame: p.activeGame
+    });
+  }
+  broadcastPublicRooms() {
+    this.broadcastAll({ type: "rooms:list", rooms: this.getPublicRooms() });
+  }
+  broadcastRoomState(room) {
+    const pub = this.toRoomPublic(room);
+    for (const p of room.players) {
+      this.sendToUser(p.id, { type: "room:state", room: pub });
+    }
+  }
+  handleConnection(ws, cookieHeader) {
+    const cookies = parseCookies(cookieHeader);
+    if (cookies.mv_session) {
+      const uid = verifyToken(cookies.mv_session);
+      if (uid) {
+        this.bindAuthenticatedSocket(ws, uid);
+      }
+    }
+    ws.on("message", (data) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(data));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+      if (msg.type === "auth") {
+        const uid = verifyToken(msg.token);
+        if (!uid) {
+          this.send(ws, { type: "auth:error", message: "Session expired. Please sign in again." });
+          return;
+        }
+        this.bindAuthenticatedSocket(ws, uid);
+        return;
+      }
+      const userId = this.userBySocket.get(ws);
+      if (!userId) {
+        this.send(ws, { type: "auth:error", message: "Not authenticated." });
+        return;
+      }
+      this.handleMessage(userId, ws, msg);
+    });
+    ws.on("close", () => this.handleDisconnect(ws));
+    ws.on("error", () => this.handleDisconnect(ws));
+  }
+  bindAuthenticatedSocket(ws, userId) {
+    const existingUser = this.userBySocket.get(ws);
+    if (existingUser === userId) return;
+    if (existingUser) {
+      this.socketsByUser.get(existingUser)?.delete(ws);
+    }
+    this.userBySocket.set(ws, userId);
+    let set = this.socketsByUser.get(userId);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      this.socketsByUser.set(userId, set);
+    }
+    set.add(ws);
+    touchLastSeen(userId);
+    const pendingTimer = this.disconnectTimers.get(userId);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.disconnectTimers.delete(userId);
+    }
+    const counts = this.getPresenceCounts();
+    this.send(ws, { type: "auth:ok", userId, onlineCount: counts.onlineCount });
+    this.send(ws, { type: "rooms:list", rooms: this.getPublicRooms() });
+    this.broadcastPresenceStats();
+    this.broadcastUserPresence(userId);
+    const code = this.roomCodeByUser.get(userId);
+    if (code) {
+      const room = this.rooms.get(code);
+      if (room) {
+        const player = room.players.find((p) => p.id === userId);
+        if (player && !player.connected) {
+          player.connected = true;
+          this.broadcastRoomState(room);
+          for (const other of room.players) {
+            if (other.id !== userId) {
+              this.sendToUser(other.id, { type: "match:opponent_reconnected" });
+            }
+          }
+        } else {
+          this.send(ws, { type: "room:state", room: this.toRoomPublic(room) });
+        }
+        if (room.session) {
+          this.send(ws, { type: "match:state", state: room.session.getStateFor(userId) });
+        }
+      }
+    }
+    const queued = this.queue.get(userId);
+    if (queued) {
+      this.send(ws, {
+        type: "queue:status",
+        searching: true,
+        gameId: queued.gameId,
+        bestOf: queued.bestOf,
+        elapsedSec: Math.floor((Date.now() - queued.joinedAt) / 1e3)
+      });
+    }
+  }
+  handleDisconnect(ws) {
+    const userId = this.userBySocket.get(ws);
+    if (!userId) return;
+    this.userBySocket.delete(ws);
+    const set = this.socketsByUser.get(userId);
+    if (set) {
+      set.delete(ws);
+      if (set.size > 0) return;
+      this.socketsByUser.delete(userId);
+    }
+    touchLastSeen(userId);
+    this.leaveQueue(userId);
+    this.broadcastPresenceStats();
+    this.broadcastUserPresence(userId);
+    const code = this.roomCodeByUser.get(userId);
+    if (!code) return;
+    const room = this.rooms.get(code);
+    if (!room) {
+      this.roomCodeByUser.delete(userId);
+      return;
+    }
+    const player = room.players.find((p) => p.id === userId);
+    if (!player) return;
+    player.connected = false;
+    this.broadcastRoomState(room);
+    if (room.status === "playing" || room.status === "starting") {
+      if (room.isPractice) {
+        this.destroyRoom(room.code);
+        return;
+      }
+      if (room.gameId === "truth-or-dare") {
+        return;
+      }
+      for (const other of room.players) {
+        if (other.id !== userId) {
+          this.sendToUser(other.id, {
+            type: "match:opponent_disconnected",
+            secondsLeft: Math.round(DISCONNECT_GRACE_MS / 1e3)
+          });
+        }
+      }
+      const existingTimer = this.disconnectTimers.get(userId);
+      if (existingTimer) clearTimeout(existingTimer);
+      const timer = setTimeout(() => {
+        this.disconnectTimers.delete(userId);
+        const current = this.rooms.get(code);
+        if (!current || !current.session) return;
+        const p = current.players.find((pl) => pl.id === userId);
+        if (p && !p.connected && (current.status === "playing" || current.status === "starting")) {
+          current.session.forfeit(userId);
+        }
+      }, DISCONNECT_GRACE_MS);
+      this.disconnectTimers.set(userId, timer);
+    } else if (room.status === "waiting") {
+      this.leaveRoom(userId);
+    }
+  }
+  handleMessage(userId, ws, msg) {
+    switch (msg.type) {
+      case "presence:ping":
+        touchLastSeen(userId);
+        break;
+      case "queue:join":
+        if (!isValidGameId(msg.gameId)) return;
+        this.joinQueue(userId, msg.gameId, msg.bestOf === 5 ? 5 : 3);
+        break;
+      case "queue:leave":
+        this.leaveQueue(userId);
+        break;
+      case "room:create":
+        if (!isValidGameId(msg.gameId)) return;
+        this.createRoom(userId, msg.gameId, Boolean(msg.isPrivate), msg.bestOf === 5 ? 5 : 3, false);
+        break;
+      case "room:practice":
+        if (!isValidGameId(msg.gameId)) return;
+        this.createRoom(userId, msg.gameId, true, msg.bestOf === 5 ? 5 : 3, true);
+        break;
+      case "room:join":
+        if (typeof msg.code !== "string") return;
+        this.joinRoomByCode(userId, msg.code.trim().toUpperCase());
+        break;
+      case "room:leave":
+        this.leaveRoom(userId);
+        break;
+      case "room:ready":
+        this.setPlayerReady(userId, Boolean(msg.ready));
+        break;
+      case "room:start":
+        this.startRoomMatch(userId);
+        break;
+      case "room:rematch":
+        this.voteRematch(userId);
+        break;
+      case "invite:send":
+        if (!isValidGameId(msg.gameId) || typeof msg.toUserId !== "string") return;
+        this.sendInvite(userId, msg.toUserId, msg.gameId, msg.roomCode, msg.bestOf === 5 ? 5 : 3);
+        break;
+      case "invite:respond":
+        if (typeof msg.inviteId !== "string") return;
+        this.respondInvite(userId, msg.inviteId, Boolean(msg.accept));
+        break;
+      case "game:action": {
+        const code = this.roomCodeByUser.get(userId);
+        if (!code) return;
+        const room = this.rooms.get(code);
+        if (!room || !room.session) return;
+        if (msg.action && typeof msg.action === "object") {
+          room.session.handleAction(userId, msg.action);
+        }
+        break;
+      }
+      default:
+        this.send(ws, { type: "toast", level: "error", message: "Unsupported action." });
+    }
+  }
+  toRoomPlayer(userId, ready = false) {
+    const pub = toPublicUser(userId, this.getPresence);
+    if (!pub) return null;
+    return {
+      id: pub.id,
+      playerId: pub.playerId,
+      username: pub.username,
+      avatarId: pub.avatarId,
+      level: pub.level,
+      ready,
+      connected: true,
+      isBot: pub.isBot
+    };
+  }
+  joinQueue(userId, gameId, bestOf) {
+    this.leaveRoom(userId);
+    this.queue.delete(userId);
+    const matchTicket = [...this.queue.values()].find(
+      (t) => t.userId !== userId && t.gameId === gameId && (gameId !== "rps" || t.bestOf === bestOf) && this.socketsByUser.has(t.userId)
+    );
+    if (matchTicket) {
+      this.queue.delete(matchTicket.userId);
+      this.sendToUser(matchTicket.userId, { type: "queue:status", searching: false, gameId: null, elapsedSec: 0 });
+      this.sendToUser(userId, { type: "queue:status", searching: false, gameId: null, elapsedSec: 0 });
+      const p1 = this.toRoomPlayer(matchTicket.userId, true);
+      const p2 = this.toRoomPlayer(userId, true);
+      if (!p1 || !p2) return;
+      const code = generateRoomCode(new Set(this.rooms.keys()));
+      const room = {
+        code,
+        gameId,
+        hostId: p1.id,
+        isPrivate: true,
+        bestOf,
+        status: "waiting",
+        players: [p1, p2],
+        createdAt: Date.now(),
+        isPractice: false,
+        session: null,
+        rematchVotes: /* @__PURE__ */ new Set()
+      };
+      this.rooms.set(code, room);
+      this.roomCodeByUser.set(p1.id, code);
+      this.roomCodeByUser.set(p2.id, code);
+      this.broadcastRoomState(room);
+      this.launchSession(room);
+      return;
+    }
+    this.queue.set(userId, { userId, gameId, bestOf, joinedAt: Date.now() });
+    this.sendToUser(userId, { type: "queue:status", searching: true, gameId, bestOf, elapsedSec: 0 });
+  }
+  leaveQueue(userId) {
+    if (!this.queue.has(userId)) return;
+    this.queue.delete(userId);
+    this.sendToUser(userId, { type: "queue:status", searching: false, gameId: null, elapsedSec: 0 });
+  }
+  createRoom(userId, gameId, isPrivate, bestOf, isPractice) {
+    this.leaveQueue(userId);
+    this.leaveRoom(userId);
+    const host = this.toRoomPlayer(userId, isPractice);
+    if (!host) return null;
+    const code = generateRoomCode(new Set(this.rooms.keys()));
+    const players = [host];
+    if (isPractice) {
+      if (gameId === "truth-or-dare") {
+        players.push(
+          {
+            id: `${BOT_USER_ID}_a`,
+            playerId: "MV-B1",
+            username: "NovaBot",
+            avatarId: "phoenix",
+            level: 4,
+            ready: true,
+            connected: true,
+            isBot: true
+          },
+          {
+            id: `${BOT_USER_ID}_b`,
+            playerId: "MV-B2",
+            username: "EchoBot",
+            avatarId: "prism",
+            level: 6,
+            ready: true,
+            connected: true,
+            isBot: true
+          }
+        );
+      } else {
+        const bot = getBotPublic();
+        players.push({
+          id: bot.id,
+          playerId: bot.playerId,
+          username: bot.username,
+          avatarId: bot.avatarId,
+          level: bot.level,
+          ready: true,
+          connected: true,
+          isBot: true
+        });
+      }
+    }
+    const room = {
+      code,
+      gameId,
+      hostId: userId,
+      isPrivate: isPractice ? true : isPrivate,
+      bestOf,
+      status: "waiting",
+      players,
+      createdAt: Date.now(),
+      isPractice,
+      session: null,
+      rematchVotes: /* @__PURE__ */ new Set()
+    };
+    this.rooms.set(code, room);
+    this.roomCodeByUser.set(userId, code);
+    this.broadcastRoomState(room);
+    if (!isPrivate && !isPractice) this.broadcastPublicRooms();
+    if (isPractice) {
+      this.launchSession(room);
+    }
+    return room;
+  }
+  joinRoomByCode(userId, code) {
+    const clean = code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const room = this.rooms.get(clean);
+    if (!room) {
+      this.sendToUser(userId, { type: "toast", level: "error", message: `Room ${clean} not found.` });
+      return;
+    }
+    if (room.players.some((p) => p.id === userId)) {
+      const pl = room.players.find((p) => p.id === userId);
+      if (pl) pl.connected = true;
+      this.broadcastRoomState(room);
+      if (room.session) {
+        this.sendToUser(userId, { type: "match:state", state: room.session.getStateFor(userId) });
+      }
+      return;
+    }
+    const maxPlayers = this.maxPlayersForGame(room.gameId);
+    if (room.players.length >= maxPlayers || room.status !== "waiting") {
+      this.sendToUser(userId, { type: "toast", level: "error", message: "That room is already full or active." });
+      return;
+    }
+    this.leaveQueue(userId);
+    this.leaveRoom(userId);
+    const joiner = this.toRoomPlayer(userId, false);
+    if (!joiner) return;
+    room.players.push(joiner);
+    this.roomCodeByUser.set(userId, room.code);
+    this.broadcastRoomState(room);
+    this.broadcastPublicRooms();
+    this.sendToUser(room.hostId, {
+      type: "toast",
+      level: "success",
+      message: `${joiner.username} joined your room.`
+    });
+  }
+  leaveRoom(userId) {
+    const code = this.roomCodeByUser.get(userId);
+    if (!code) return;
+    this.roomCodeByUser.delete(userId);
+    this.sendToUser(userId, { type: "room:state", room: null });
+    const room = this.rooms.get(code);
+    if (!room) return;
+    if (room.session && (room.status === "playing" || room.status === "starting") && !room.isPractice) {
+      room.session.forfeit(userId);
+      room.players = room.players.filter((p) => p.id !== userId);
+      if (room.players.length === 0) {
+        this.destroyRoom(code);
+      } else {
+        this.broadcastRoomState(room);
+      }
+      return;
+    }
+    if (room.isPractice) {
+      this.destroyRoom(code);
+      return;
+    }
+    room.players = room.players.filter((p) => p.id !== userId);
+    if (room.players.length === 0) {
+      this.destroyRoom(code);
+    } else {
+      if (room.hostId === userId) {
+        room.hostId = room.players[0].id;
+      }
+      room.status = "waiting";
+      room.rematchVotes.clear();
+      if (room.session) {
+        room.session.destroy();
+        room.session = null;
+      }
+      this.broadcastRoomState(room);
+      this.broadcastPublicRooms();
+    }
+    this.broadcastUserPresence(userId);
+    this.broadcastPresenceStats();
+  }
+  destroyRoom(code) {
+    const room = this.rooms.get(code);
+    if (!room) return;
+    if (room.session) {
+      room.session.destroy();
+      room.session = null;
+    }
+    for (const p of room.players) {
+      if (this.roomCodeByUser.get(p.id) === code) {
+        this.roomCodeByUser.delete(p.id);
+        this.sendToUser(p.id, { type: "room:state", room: null });
+      }
+    }
+    this.rooms.delete(code);
+    this.broadcastPublicRooms();
+    this.broadcastPresenceStats();
+  }
+  setPlayerReady(userId, ready) {
+    const code = this.roomCodeByUser.get(userId);
+    if (!code) return;
+    const room = this.rooms.get(code);
+    if (!room || room.status !== "waiting") return;
+    const p = room.players.find((pl) => pl.id === userId);
+    if (!p) return;
+    p.ready = ready;
+    this.broadcastRoomState(room);
+    if (room.gameId !== "truth-or-dare" && room.players.length === 2 && room.players.every((pl) => pl.ready)) {
+      this.launchSession(room);
+    }
+  }
+  startRoomMatch(userId) {
+    const code = this.roomCodeByUser.get(userId);
+    if (!code) return;
+    const room = this.rooms.get(code);
+    if (!room || room.status !== "waiting") return;
+    if (room.hostId !== userId) return;
+    if (room.players.length < 2) {
+      this.sendToUser(userId, { type: "toast", level: "error", message: "Waiting for a second player to join." });
+      return;
+    }
+    this.launchSession(room);
+  }
+  voteRematch(userId) {
+    const code = this.roomCodeByUser.get(userId);
+    if (!code) return;
+    const room = this.rooms.get(code);
+    if (!room || room.status !== "finished") return;
+    if (room.players.length < 2) return;
+    room.rematchVotes.add(userId);
+    if (room.isPractice) {
+      this.launchSession(room);
+      return;
+    }
+    const other = room.players.find((p) => p.id !== userId);
+    if (other && !room.rematchVotes.has(other.id)) {
+      this.sendToUser(other.id, { type: "toast", level: "info", message: "Rematch requested!" });
+    }
+    const needed = room.gameId === "truth-or-dare" ? Math.min(2, room.players.filter((p) => !p.isBot).length) : 2;
+    if (room.rematchVotes.size >= needed) {
+      room.rematchVotes.clear();
+      this.launchSession(room);
+    }
+  }
+  launchSession(room) {
+    if (room.session) {
+      room.session.destroy();
+      room.session = null;
+    }
+    room.status = "playing";
+    room.rematchVotes.clear();
+    const factory = GAME_SESSION_FACTORIES[room.gameId];
+    const playerIds = room.players.map((p) => p.id);
+    const playerNames = Object.fromEntries(room.players.map((p) => [p.id, p.username]));
+    const session = factory({
+      gameId: room.gameId,
+      players: playerIds,
+      hostId: room.hostId,
+      playerNames,
+      bestOf: room.bestOf,
+      isPractice: room.isPractice,
+      emitState: (forUserId, state) => {
+        this.sendToUser(forUserId, { type: "match:state", state });
+      },
+      emitReaction: (emoji, userId, username) => {
+        const reaction = {
+          id: crypto3.randomUUID(),
+          emoji,
+          userId,
+          username,
+          createdAt: Date.now()
+        };
+        for (const pl of room.players) {
+          this.sendToUser(pl.id, { type: "tod:reaction", reaction });
+        }
+      },
+      onFinish: (result) => {
+        room.status = "finished";
+        let recorded;
+        if (room.gameId === "truth-or-dare") {
+          recorded = recordPartyMatchResult({
+            gameId: room.gameId,
+            modeLabel: result.modeLabel,
+            playerIds,
+            scores: result.scores,
+            winnerId: result.winnerId,
+            isDraw: result.isDraw,
+            isPractice: room.isPractice
+          });
+        } else {
+          const [pA, pB] = room.players;
+          const scoreA = result.scores[pA.id] ?? 0;
+          const scoreB = result.scores[pB.id] ?? 0;
+          recorded = recordMatchResult({
+            gameId: room.gameId,
+            modeLabel: result.modeLabel,
+            playerA: pA.id,
+            playerB: pB.id,
+            scoreA,
+            scoreB,
+            winnerId: result.winnerId,
+            isDraw: result.isDraw,
+            isPractice: room.isPractice
+          });
+        }
+        for (const pl of room.players) {
+          if (pl.id.startsWith(BOT_USER_ID)) continue;
+          const updatedUser = toPublicUser(pl.id, this.getPresence);
+          if (updatedUser) {
+            this.sendToUser(pl.id, {
+              type: "match:finished_stats",
+              user: updatedUser,
+              unlockedAchievements: recorded.unlockedByPlayer[pl.id] ?? [],
+              xpEarned: recorded.xpByPlayer[pl.id] ?? 0
+            });
+          }
+          this.broadcastUserPresence(pl.id);
+        }
+        this.broadcastRoomState(room);
+        this.broadcastPresenceStats();
+        return { xpEarned: recorded.xpByPlayer };
+      }
+    });
+    room.session = session;
+    this.broadcastRoomState(room);
+    this.broadcastPublicRooms();
+    this.broadcastPresenceStats();
+    for (const pl of room.players) {
+      if (!pl.isBot) this.broadcastUserPresence(pl.id);
+    }
+    session.start();
+  }
+  sendInvite(fromUserId, toUserId, gameId, roomCode, bestOf) {
+    if (fromUserId === toUserId) return;
+    if (!this.socketsByUser.has(toUserId)) {
+      this.sendToUser(fromUserId, { type: "toast", level: "error", message: "That player is currently offline." });
+      return;
+    }
+    const fromUser = toPublicUser(fromUserId, this.getPresence);
+    if (!fromUser) return;
+    let targetCode = roomCode;
+    if (!targetCode || !this.rooms.has(targetCode)) {
+      const created = this.createRoom(fromUserId, gameId, true, bestOf, false);
+      if (!created) return;
+      targetCode = created.code;
+    }
+    const invite = {
+      id: crypto3.randomUUID(),
+      roomCode: targetCode,
+      gameId,
+      bestOf,
+      from: fromUser,
+      createdAt: Date.now()
+    };
+    this.invites.set(invite.id, invite);
+    setTimeout(() => this.invites.delete(invite.id), 45e3);
+    this.sendToUser(toUserId, { type: "invite:received", invite });
+    this.sendToUser(fromUserId, { type: "toast", level: "success", message: "Match invite sent." });
+  }
+  respondInvite(userId, inviteId, accept) {
+    const invite = this.invites.get(inviteId);
+    if (!invite) {
+      if (accept) {
+        this.sendToUser(userId, { type: "toast", level: "error", message: "Invite has expired." });
+      }
+      return;
+    }
+    this.invites.delete(inviteId);
+    if (!accept) {
+      const me = toPublicUser(userId, this.getPresence);
+      this.sendToUser(invite.from.id, {
+        type: "invite:declined",
+        byUsername: me?.username || "Player"
+      });
+      return;
+    }
+    this.joinRoomByCode(userId, invite.roomCode);
+  }
+};
+
+// server.ts
+var PORT = Number(process.env.PORT) || 3e3;
+var IS_PROD = process.env.NODE_ENV === "production";
+function parseCookies2(header) {
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+function setSessionCookie(req, res, token) {
+  const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https";
+  const parts = [
+    `mv_session=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${60 * 60 * 24 * 14}`
+  ];
+  if (isHttps) {
+    parts.push("Secure", "SameSite=None", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  res.setHeader("Set-Cookie", parts.join("; "));
+}
+function clearSessionCookie(req, res) {
+  const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https";
+  const parts = ["mv_session=", "Path=/", "HttpOnly", "Max-Age=0"];
+  if (isHttps) {
+    parts.push("Secure", "SameSite=None", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  res.setHeader("Set-Cookie", parts.join("; "));
+}
+function extractToken(req) {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith("Bearer ")) {
+    return auth.slice(7).trim();
+  }
+  const cookies = parseCookies2(req.headers.cookie);
+  return cookies.mv_session || null;
+}
+function verifyMutationOrigin(req) {
+  if (req.headers.authorization?.startsWith("Bearer ")) return true;
+  if (req.headers["x-requested-with"] === "MiniVerse") return true;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).host;
+    const expectedHost = String(req.headers["x-forwarded-host"] || req.headers.host || "");
+    return originHost === expectedHost;
+  } catch {
+    return false;
+  }
+}
+function getClientIp(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  let raw = "";
+  if (typeof fwd === "string" && fwd.trim()) {
+    raw = fwd.split(",")[0].trim();
+  } else if (Array.isArray(fwd) && fwd.length > 0) {
+    raw = String(fwd[0]).split(",")[0].trim();
+  } else {
+    raw = String(req.ip || req.socket.remoteAddress || "").trim();
+  }
+  const normalized = raw.replace(/^::ffff:/i, "").trim();
+  if (!normalized || !/^[0-9a-fA-F.:]+$/.test(normalized)) {
+    return "unknown";
+  }
+  return normalized.toLowerCase();
+}
+function resolveRequestSession(req, res) {
+  const existingToken = extractToken(req);
+  const existingUid = existingToken ? verifyToken(existingToken) : null;
+  if (existingToken && existingUid) {
+    return { userId: existingUid, token: existingToken, isDeviceAuto: false };
+  }
+  const device = getOrCreateDeviceAccount(getClientIp(req));
+  setSessionCookie(req, res, device.token);
+  return { userId: device.userId, token: device.token, isDeviceAuto: true };
+}
+async function start() {
+  const app = express();
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "64kb" }));
+  const server = http.createServer(app);
+  const hub = new MultiplayerHub(server);
+  const requireAuth = (req, res, next) => {
+    const token = extractToken(req);
+    const uid = token ? verifyToken(token) : null;
+    if (!uid) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && !verifyMutationOrigin(req)) {
+      res.status(403).json({ error: "Origin mismatch." });
+      return;
+    }
+    req.userId = uid;
+    next();
+  };
+  app.get("/api/meta", (_req, res) => {
+    res.json({
+      games: GAME_REGISTRY,
+      achievements: ACHIEVEMENTS,
+      presence: hub.getPresenceCounts()
+    });
+  });
+  app.get("/api/rooms", (_req, res) => {
+    res.json({ rooms: hub.getPublicRooms() });
+  });
+  app.post("/api/auth/signup", (req, res) => {
+    const { email, username, password, avatarId } = req.body ?? {};
+    if (typeof email !== "string" || typeof username !== "string" || typeof password !== "string") {
+      res.status(400).json({ error: "Missing required fields." });
+      return;
+    }
+    const result = createUserAccount({ email, username, password, avatarId });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    const user = getPrivateUser(result.userId, hub.getPresence);
+    setSessionCookie(req, res, result.token);
+    res.status(201).json({ user, token: result.token });
+  });
+  app.post("/api/auth/login", (req, res) => {
+    const { identifier, password } = req.body ?? {};
+    if (typeof identifier !== "string" || typeof password !== "string") {
+      res.status(400).json({ error: "Enter your email or username and password." });
+      return;
+    }
+    const result = authenticateUser(identifier, password);
+    if (!result.ok) {
+      res.status(401).json({ error: result.error });
+      return;
+    }
+    const user = getPrivateUser(result.userId, hub.getPresence);
+    setSessionCookie(req, res, result.token);
+    res.json({ user, token: result.token });
+  });
+  app.post("/api/auth/guest", (req, res) => {
+    const desiredName = typeof req.body?.username === "string" ? req.body.username : void 0;
+    const { userId, token } = createGuestAccount(desiredName);
+    const user = getPrivateUser(userId, hub.getPresence);
+    setSessionCookie(req, res, token);
+    res.status(201).json({ user, token });
+  });
+  app.post("/api/auth/device", (req, res) => {
+    if (!verifyMutationOrigin(req)) {
+      res.status(403).json({ error: "Origin mismatch." });
+      return;
+    }
+    const device = getOrCreateDeviceAccount(getClientIp(req));
+    const user = getPrivateUser(device.userId, hub.getPresence);
+    setSessionCookie(req, res, device.token);
+    res.json({
+      user,
+      token: device.token,
+      dailyReward: getDailyRewardInfo(device.userId)
+    });
+  });
+  app.post("/api/auth/logout", (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+  app.get("/api/auth/me", (req, res) => {
+    const session = resolveRequestSession(req, res);
+    const user = getPrivateUser(session.userId, hub.getPresence);
+    if (!user) {
+      res.status(500).json({ error: "Could not initialize player profile." });
+      return;
+    }
+    res.json({
+      user,
+      token: session.token,
+      dailyReward: getDailyRewardInfo(session.userId),
+      isDeviceAuto: session.isDeviceAuto
+    });
+  });
+  app.patch("/api/profile", requireAuth, (req, res) => {
+    const { username, avatarId } = req.body ?? {};
+    const patch = {};
+    if (typeof username === "string") patch.username = username;
+    if (typeof avatarId === "string") patch.avatarId = avatarId;
+    const result = updateUserProfile(req.userId, patch);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    const user = getPrivateUser(req.userId, hub.getPresence);
+    res.json({ user });
+  });
+  app.get("/api/history", requireAuth, (req, res) => {
+    res.json({ matches: getMatchHistory(req.userId) });
+  });
+  app.get("/api/daily-reward", requireAuth, (req, res) => {
+    res.json({ dailyReward: getDailyRewardInfo(req.userId) });
+  });
+  app.post("/api/daily-reward/claim", requireAuth, (req, res) => {
+    const result = claimDailyReward(req.userId);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    const user = getPrivateUser(req.userId, hub.getPresence);
+    res.json({
+      xpEarned: result.xpEarned,
+      unlockedAchievements: result.unlockedAchievements,
+      dailyReward: result.info,
+      user
+    });
+  });
+  app.get("/api/leaderboard", (req, res) => {
+    const sortParam = String(req.query.sort || "xp");
+    const sortBy = ["xp", "wins", "quiz", "rps"].includes(sortParam) ? sortParam : "xp";
+    res.json({ players: getLeaderboard(hub.getPresence, sortBy) });
+  });
+  app.get("/api/friends", requireAuth, (req, res) => {
+    res.json(getFriendsOverview(req.userId, hub.getPresence));
+  });
+  app.get("/api/players/search", requireAuth, (req, res) => {
+    const q = String(req.query.q || "").slice(0, 40);
+    res.json({ players: searchPlayers(q, req.userId, hub.getPresence) });
+  });
+  app.post("/api/friends/request", requireAuth, (req, res) => {
+    const toUserId = req.body?.toUserId;
+    if (typeof toUserId !== "string") {
+      res.status(400).json({ error: "Invalid player." });
+      return;
+    }
+    const result = sendFriendRequest(req.userId, toUserId);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    hub.notifyFriendsChanged([req.userId, toUserId]);
+    res.json({ ok: true });
+  });
+  app.post("/api/friends/accept", requireAuth, (req, res) => {
+    const requestId = req.body?.requestId;
+    if (typeof requestId !== "string") {
+      res.status(400).json({ error: "Invalid request." });
+      return;
+    }
+    const result = acceptFriendRequest(req.userId, requestId);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    hub.notifyFriendsChanged([req.userId, ...result.friendId ? [result.friendId] : []]);
+    res.json({ ok: true });
+  });
+  app.post("/api/friends/decline", requireAuth, (req, res) => {
+    const requestId = req.body?.requestId;
+    if (typeof requestId !== "string") {
+      res.status(400).json({ error: "Invalid request." });
+      return;
+    }
+    declineFriendRequest(req.userId, requestId);
+    hub.notifyFriendsChanged([req.userId]);
+    res.json({ ok: true });
+  });
+  app.delete("/api/friends/:friendId", requireAuth, (req, res) => {
+    const friendId = String(req.params.friendId || "");
+    removeFriend(req.userId, friendId);
+    hub.notifyFriendsChanged([req.userId, friendId]);
+    res.json({ ok: true });
+  });
+  if (!IS_PROD) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: "spa"
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path3.resolve(process.cwd(), "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      const indexFile = path3.join(distDir, "index.html");
+      if (fs3.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send("App build not found.");
+      }
+    });
+  }
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`MiniVerse server listening on http://localhost:${PORT}`);
+  });
+}
+start().catch((err) => {
+  console.error("Fatal MiniVerse server error:", err);
+  process.exit(1);
+});

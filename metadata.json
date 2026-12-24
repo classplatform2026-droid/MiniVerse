@@ -1,0 +1,6 @@
+{
+  "name": "MiniVerse",
+  "description": "Real-time online and friends multiplayer mini-games platform featuring Quiz Battle and Rock Paper Scissors.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
